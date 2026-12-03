@@ -160,6 +160,47 @@ fn match_model_def(model: &str) -> Option<ModelDef> {
     None
 }
 
+/// Claude Code 在 system 开头注入的计费行前缀
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+
+/// 去掉 system 块开头的 Claude Code 计费行（`x-anthropic-billing-header: cc_version=…; cch=…;`）
+///
+/// 该行只供 Anthropic 计费使用，部分版本/配置下 `cch`、`cc_prompt_id`、`cc_turn_index`
+/// 每轮都变。它位于 prompt 最前面，原样转发会让 Kiro 前缀缓存每轮从开头失配、按全价计费。
+/// 返回 `None` 表示该块不含计费行。
+fn strip_billing_header(text: &str) -> Option<&str> {
+    if !text.starts_with(BILLING_HEADER_PREFIX) {
+        return None;
+    }
+    Some(match text.find('\n') {
+        Some(pos) => &text[pos + 1..],
+        None => "",
+    })
+}
+
+/// 拼接 system 块文本，剔除 Claude Code 计费行
+fn join_system_text(system: &[super::types::SystemMessage]) -> String {
+    let mut parts = Vec::with_capacity(system.len());
+    for (idx, block) in system.iter().enumerate() {
+        match strip_billing_header(&block.text) {
+            Some(rest) => {
+                let line = block.text.lines().next().unwrap_or_default();
+                tracing::debug!(
+                    block_index = idx,
+                    billing_line = %line,
+                    remaining_len = rest.len(),
+                    "剔除 system 中的 Claude Code 计费行，避免破坏上游前缀缓存"
+                );
+                if !rest.is_empty() {
+                    parts.push(rest.to_string());
+                }
+            }
+            None => parts.push(block.text.clone()),
+        }
+    }
+    parts.join("\n")
+}
+
 /// 追加 max_tokens 约束标签（Kiro 上游通过 XML 标签识别输出上限）
 fn append_output_constraints(content: &str, max_tokens: i32) -> String {
     if max_tokens <= 0 || content.contains("<max_output_length>") {
@@ -1562,11 +1603,7 @@ fn build_history(
 
     // 1. 处理系统消息
     if let Some(ref system) = req.system {
-        let system_content: String = system
-            .iter()
-            .map(|s| s.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let system_content = join_system_text(system);
 
         if !system_content.is_empty() {
             // 追加分块写入策略（仅在启用时）与输出 token 上限到系统消息
@@ -2006,6 +2043,66 @@ mod tests {
             output_config: None,
             metadata: None,
         }
+    }
+
+    #[test]
+    fn test_join_system_text_strips_billing_header() {
+        use super::super::types::SystemMessage;
+        let block = |text: &str| SystemMessage {
+            text: text.to_string(),
+            cache_control: None,
+        };
+
+        // 独立成块的计费行整块丢弃
+        let system = vec![
+            block(
+                "x-anthropic-billing-header: cc_version=2.1.327.07e; cch=272b3; cc_turn_index=1;",
+            ),
+            block("You are Claude Code."),
+            block("Be concise."),
+        ];
+        assert_eq!(
+            join_system_text(&system),
+            "You are Claude Code.\nBe concise."
+        );
+
+        // 计费行位于块开头时只去掉这一行
+        let system = vec![block(
+            "x-anthropic-billing-header: cc_version=2; cch=5b041;\nYou are Claude Code.",
+        )];
+        assert_eq!(join_system_text(&system), "You are Claude Code.");
+
+        // 不在开头的同名文本不动
+        let system = vec![block("note: x-anthropic-billing-header: keep")];
+        assert_eq!(
+            join_system_text(&system),
+            "note: x-anthropic-billing-header: keep"
+        );
+    }
+
+    #[test]
+    fn test_billing_header_change_keeps_request_prefix_stable() {
+        let with_line = |line: &str| {
+            let mut req = chunked_policy_test_request();
+            req.tools = None;
+            req.system = Some(vec![
+                super::super::types::SystemMessage {
+                    text: line.to_string(),
+                    cache_control: None,
+                },
+                super::super::types::SystemMessage {
+                    text: "You are a helpful assistant.".to_string(),
+                    cache_control: None,
+                },
+            ]);
+            let result = convert_request(&req).unwrap();
+            serde_json::to_value(&result.conversation_state.history).unwrap()
+        };
+
+        let a = with_line("x-anthropic-billing-header: cc_version=2; cch=272b3; cc_turn_index=1;");
+        let b = with_line("x-anthropic-billing-header: cc_version=2; cch=5b041; cc_turn_index=2;");
+        assert_eq!(a, b, "计费行变化不应改变发往上游的历史");
+        assert!(!a.to_string().contains("x-anthropic-billing-header"));
     }
 
     #[test]
