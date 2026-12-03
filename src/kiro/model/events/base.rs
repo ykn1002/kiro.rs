@@ -129,6 +129,8 @@ impl Event {
                 Ok(Self::ToolUse(payload))
             }
             EventType::Metering => {
+                // 原始 payload 留档：排查计费口径（字段增减、单位）时用
+                tracing::debug!(payload = %frame.payload_as_str(), "meteringEvent 原始 payload");
                 let payload = super::MeteringEvent::from_frame(&frame)?;
                 Ok(Self::Metering(payload))
             }
@@ -137,6 +139,8 @@ impl Event {
                 Ok(Self::ContextUsage(payload))
             }
             EventType::Metadata => {
+                // 原始 payload 留档：确认上游实际下发哪些 tokenUsage 字段（如缓存读写是否存在）
+                tracing::debug!(payload = %frame.payload_as_str(), "metadataEvent 原始 payload");
                 let payload = super::MetadataEvent::from_frame(&frame)?;
                 Ok(Self::Metadata(payload))
             }

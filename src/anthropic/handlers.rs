@@ -1173,6 +1173,21 @@ async fn handle_non_stream_request(
         .and_then(|u| u.anthropic_output_tokens())
         .unwrap_or_else(|| token::estimate_output_tokens(&content));
 
+    tracing::info!(
+        model = %model,
+        credential_id = credential_id as i64,
+        credits = credits_used,
+        input_tokens = final_input_tokens,
+        input_source = super::stream::input_tokens_source(token_usage.as_ref(), context_input_tokens),
+        output_tokens = final_output_tokens,
+        uncached_input_tokens = ?token_usage.as_ref().and_then(|u| u.uncached_input_tokens),
+        total_tokens = ?token_usage.as_ref().and_then(|u| u.total_tokens),
+        cache_read_input_tokens = ?token_usage.as_ref().and_then(|u| u.cache_read_input_tokens),
+        cache_write_input_tokens = ?token_usage.as_ref().and_then(|u| u.cache_write_input_tokens),
+        context_input_tokens = ?context_input_tokens,
+        "请求用量汇总（非流式）"
+    );
+
     // 记录模型累计用量（非流式路径，每请求一次）
     crate::model_stats::record(
         model,

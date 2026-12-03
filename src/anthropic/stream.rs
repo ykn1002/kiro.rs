@@ -753,6 +753,22 @@ impl StreamContext {
         self.usage_reported = true;
         let input = self.effective_input_tokens() as i64;
         let output = self.effective_output_tokens() as i64;
+        let input_source =
+            input_tokens_source(self.token_usage.as_ref(), self.context_input_tokens);
+        tracing::info!(
+            model = %self.model,
+            credential_id = self.credential_id,
+            credits = self.credits_used,
+            input_tokens = input,
+            input_source,
+            output_tokens = output,
+            uncached_input_tokens = ?self.token_usage.as_ref().and_then(|u| u.uncached_input_tokens),
+            total_tokens = ?self.token_usage.as_ref().and_then(|u| u.total_tokens),
+            cache_read_input_tokens = ?self.token_usage.as_ref().and_then(|u| u.cache_read_input_tokens),
+            cache_write_input_tokens = ?self.token_usage.as_ref().and_then(|u| u.cache_write_input_tokens),
+            context_input_tokens = ?self.context_input_tokens,
+            "请求用量汇总（流式）"
+        );
         crate::model_stats::record(&self.model, input, output, self.credits_used);
         // 缓存读写取自 metadataEvent 精确值（无则 0）
         let (cache_read, cache_write) = self
@@ -775,7 +791,26 @@ impl StreamContext {
             self.credits_used,
         );
     }
+}
 
+/// 最终 input_tokens 的取值来源（与 effective_input_tokens 的优先级一致），供用量日志标注口径
+pub(crate) fn input_tokens_source(
+    token_usage: Option<&crate::kiro::model::events::TokenUsage>,
+    context_input_tokens: Option<i32>,
+) -> &'static str {
+    if token_usage
+        .and_then(|u| u.anthropic_input_tokens())
+        .is_some()
+    {
+        "metadata"
+    } else if context_input_tokens.is_some() {
+        "context_usage"
+    } else {
+        "estimate"
+    }
+}
+
+impl StreamContext {
     fn patch_message_start_tokens(events: &mut [SseEvent], input_tokens: i32) {
         for event in events.iter_mut() {
             if event.event == "message_start" {
