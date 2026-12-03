@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "kiro-rs-desktop"
-version = "2026.11.23"
+version = "2026.12.3"
 dependencies = [
  "chrono",
  "kiro-rs",
