@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::time::interval;
 use uuid::Uuid;
 
-use super::converter::{conversion_error_parts, convert_request};
+use super::converter::{conversion_error_parts, convert_request, get_context_window_size};
 use super::middleware::AppState;
 use super::stream::{SseEvent, StreamContext};
 use super::types::{
@@ -31,32 +31,74 @@ use super::types::{
 };
 use super::websearch;
 
+/// 请求的 prompt 规模，用于在上下文超限错误里告诉客户端超出了多少
+#[derive(Debug, Clone, Copy)]
+struct PromptSize {
+    /// 本地估算的 input tokens
+    input_tokens: i32,
+    /// 模型上下文窗口
+    context_window: i32,
+}
+
+impl PromptSize {
+    fn of(model: &str, input_tokens: i32) -> Self {
+        Self {
+            input_tokens,
+            context_window: get_context_window_size(model),
+        }
+    }
+}
+
+/// 上下文超限错误文案
+///
+/// Claude Code 以 `prompt is too long` 识别上下文超限并触发 compact，再用
+/// `prompt is too long…(\d+) tokens > (\d+)` 取出实际值与上限，按差值决定压缩多少。
+/// 我们只有本地估算值，可能偏小：估算值大于窗口时才带上数字（Anthropic 官方格式），
+/// 否则只给前缀，避免报出一个过小的差值导致压缩不够、再次超限。
+fn prompt_too_long_message(size: Option<PromptSize>, upstream_reason: &str) -> String {
+    match size {
+        Some(PromptSize {
+            input_tokens,
+            context_window,
+        }) if input_tokens > context_window => {
+            format!("prompt is too long: {input_tokens} tokens > {context_window} maximum")
+        }
+        _ => format!(
+            "prompt is too long: {upstream_reason}. Compact or reduce conversation history, system prompt, or tools."
+        ),
+    }
+}
+
 /// 将 KiroProvider 错误映射为 HTTP 响应
-fn map_provider_error(err: Error, passthrough_retry_after: bool) -> Response {
+///
+/// `prompt_size` 为 `None` 时（如纯透传路径）上下文超限错误不带 token 数。
+fn map_provider_error(
+    err: Error,
+    passthrough_retry_after: bool,
+    prompt_size: Option<PromptSize>,
+) -> Response {
     let err_str = err.to_string();
 
-    // 上下文窗口满了（对话历史累积超出模型上下文窗口限制）
-    if err_str.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
-        tracing::warn!(error = %err, "上游拒绝请求：上下文窗口已满（不应重试）");
+    // 上下文窗口满了（对话历史累积超出模型上下文窗口限制）/ 单次输入太长
+    let too_long_reason = if err_str.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
+        Some("context window is full (upstream CONTENT_LENGTH_EXCEEDS_THRESHOLD)")
+    } else if err_str.contains("Input is too long") {
+        Some("input exceeds the upstream limit")
+    } else {
+        None
+    };
+    if let Some(reason) = too_long_reason {
+        let message = prompt_too_long_message(prompt_size, reason);
+        tracing::warn!(
+            error = %err,
+            input_tokens = prompt_size.map(|s| s.input_tokens),
+            context_window = prompt_size.map(|s| s.context_window),
+            client_message = %message,
+            "上游拒绝请求：上下文超限（不应重试）"
+        );
         return (
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "invalid_request_error",
-                "Context window is full. Reduce conversation history, system prompt, or tools.",
-            )),
-        )
-            .into_response();
-    }
-
-    // 单次输入太长（请求体本身超出上游限制）
-    if err_str.contains("Input is too long") {
-        tracing::warn!(error = %err, "上游拒绝请求：输入过长（不应重试）");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "invalid_request_error",
-                "Input is too long. Reduce the size of your messages.",
-            )),
+            Json(ErrorResponse::new("invalid_request_error", message)),
         )
             .into_response();
     }
@@ -499,7 +541,8 @@ async fn handle_anthropic_passthrough_only(
     };
     let upstream = match result {
         Ok(r) => r,
-        Err(e) => return map_provider_error(e, passthrough_retry_after),
+        // 纯透传：上游自己的错误体不含我们的估算，不带 token 数
+        Err(e) => return map_provider_error(e, passthrough_retry_after, None),
     };
     passthrough_response(
         upstream.response,
@@ -551,7 +594,13 @@ async fn handle_stream_request(
         .await
     {
         Ok(r) => r,
-        Err(e) => return map_provider_error(e, passthrough_retry_after),
+        Err(e) => {
+            return map_provider_error(
+                e,
+                passthrough_retry_after,
+                Some(PromptSize::of(model, input_tokens)),
+            );
+        }
     };
 
     // 透传凭据：响应已是标准 Anthropic SSE，原样转发（不做 Kiro 解码 / 断流重放）
@@ -882,8 +931,6 @@ fn create_sse_stream(
     processing_stream
 }
 
-use super::converter::get_context_window_size;
-
 /// 处理非流式请求
 #[allow(clippy::too_many_arguments)]
 async fn handle_non_stream_request(
@@ -911,7 +958,13 @@ async fn handle_non_stream_request(
         .await
     {
         Ok(r) => r,
-        Err(e) => return map_provider_error(e, passthrough_retry_after),
+        Err(e) => {
+            return map_provider_error(
+                e,
+                passthrough_retry_after,
+                Some(PromptSize::of(model, input_tokens)),
+            );
+        }
     };
 
     // 透传凭据：响应为标准 Anthropic JSON/SSE，原样转发（不做 Kiro 解码）
@@ -1301,7 +1354,7 @@ mod tests {
             message: "流式 API 请求失败: 429 Too Many Requests".to_string(),
             retry_after: Some(Duration::from_secs(30)),
         });
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             resp.headers()
@@ -1318,7 +1371,7 @@ mod tests {
             message: "流式 API 请求失败: 429 Too Many Requests".to_string(),
             retry_after: Some(Duration::from_secs(30)),
         });
-        let resp = map_provider_error(err, false);
+        let resp = map_provider_error(err, false, None);
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().get(header::RETRY_AFTER).is_none());
     }
@@ -1330,7 +1383,7 @@ mod tests {
             message: "local credential RPM limit exceeded (8/min)".to_string(),
             retry_after: Some(Duration::from_secs(12)),
         });
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             resp.headers()
@@ -1347,7 +1400,7 @@ mod tests {
             message: "流式 API 请求失败（所有凭据已用尽）: 402".to_string(),
             retry_after: None,
         });
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     }
 
@@ -1359,21 +1412,89 @@ mod tests {
             message: "流式 API 请求失败: 403 Forbidden".to_string(),
             retry_after: None,
         });
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
     fn test_map_provider_error_plain_error_is_502() {
         let err = anyhow::anyhow!("网络发送失败");
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
     fn test_map_provider_error_context_full_is_400() {
         let err = anyhow::anyhow!("xxx CONTENT_LENGTH_EXCEEDS_THRESHOLD yyy");
-        let resp = map_provider_error(err, true);
+        let resp = map_provider_error(err, true, None);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    async fn error_message(resp: Response) -> String {
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        json["error"]["message"].as_str().unwrap().to_string()
+    }
+
+    /// 估算值超过窗口时按 Anthropic 官方格式带上数字，Claude Code 据此计算压缩量
+    #[tokio::test]
+    async fn test_map_provider_error_too_long_includes_token_counts() {
+        let size = PromptSize {
+            input_tokens: 210_000,
+            context_window: 200_000,
+        };
+        let resp = map_provider_error(
+            anyhow::anyhow!("CONTENT_LENGTH_EXCEEDS_THRESHOLD"),
+            true,
+            Some(size),
+        );
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error_message(resp).await,
+            "prompt is too long: 210000 tokens > 200000 maximum"
+        );
+    }
+
+    /// 估算值未超过窗口（估算偏小）时不报数字，避免给出过小的差值
+    #[tokio::test]
+    async fn test_map_provider_error_too_long_omits_underestimated_counts() {
+        let size = PromptSize {
+            input_tokens: 150_000,
+            context_window: 200_000,
+        };
+        let resp = map_provider_error(
+            anyhow::anyhow!("CONTENT_LENGTH_EXCEEDS_THRESHOLD"),
+            true,
+            Some(size),
+        );
+        let msg = error_message(resp).await;
+        assert!(msg.starts_with("prompt is too long: "), "{msg}");
+        assert!(!msg.contains("tokens >"), "{msg}");
+    }
+
+    /// Claude Code 靠 "prompt is too long" 识别上下文超限并触发 compact
+    #[tokio::test]
+    async fn test_map_provider_error_too_long_says_prompt_is_too_long() {
+        for raw in [
+            "xxx CONTENT_LENGTH_EXCEEDS_THRESHOLD yyy",
+            "Input is too long for requested model",
+        ] {
+            let resp = map_provider_error(anyhow::anyhow!(raw.to_string()), true, None);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["type"], "invalid_request_error");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("prompt is too long"),
+                "{json}"
+            );
+        }
     }
 }

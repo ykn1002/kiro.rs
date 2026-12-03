@@ -610,26 +610,25 @@ async fn handle_non_stream_request(
 pub(crate) fn map_provider_error(err: Error, passthrough_retry_after: bool) -> Response {
     let err_str = err.to_string();
 
+    // 上下文超限：带上 OpenAI 的 context_length_exceeded code，Codex 等客户端据此触发自动压缩
+    let context_exceeded = |message: &str| {
+        let mut body = ErrorResponse::new("invalid_request_error", message);
+        body.error.code = Some("context_length_exceeded".to_string());
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    };
+
     if err_str.contains("CONTENT_LENGTH_EXCEEDS_THRESHOLD") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "invalid_request_error",
-                "Context window is full. Reduce conversation history, system prompt, or tools.",
-            )),
-        )
-            .into_response();
+        tracing::warn!(error = %err, "上游拒绝请求：上下文窗口已满（不应重试）");
+        return context_exceeded(
+            "Your input exceeds the context window of this model (upstream CONTENT_LENGTH_EXCEEDS_THRESHOLD). Compact or reduce conversation history, system prompt, or tools.",
+        );
     }
 
     if err_str.contains("Input is too long") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "invalid_request_error",
-                "Input is too long. Reduce the size of your messages.",
-            )),
-        )
-            .into_response();
+        tracing::warn!(error = %err, "上游拒绝请求：输入过长（不应重试）");
+        return context_exceeded(
+            "Your input exceeds the context window of this model. Compact or reduce the size of your messages.",
+        );
     }
 
     if let Some(api_err) = err.downcast_ref::<crate::kiro::provider::UpstreamApiError>() {
@@ -673,4 +672,26 @@ pub(crate) fn map_provider_error(err: Error, passthrough_retry_after: bool) -> R
         )),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod context_error_tests {
+    use super::*;
+
+    /// Codex 等 OpenAI 客户端靠 code=context_length_exceeded 识别上下文超限
+    #[tokio::test]
+    async fn test_map_provider_error_too_long_has_context_length_code() {
+        for raw in [
+            "xxx CONTENT_LENGTH_EXCEEDS_THRESHOLD yyy",
+            "Input is too long for requested model",
+        ] {
+            let resp = map_provider_error(anyhow::anyhow!(raw.to_string()), true);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["code"], "context_length_exceeded", "{json}");
+        }
+    }
 }
