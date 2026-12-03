@@ -45,7 +45,7 @@
 | `proxyPassword` | string | - | 代理密码 |
 | `adminApiKey` | string | - | Admin API 密钥，配置后启用凭据管理 API 和 Web 管理界面 |
 | `loadBalancingMode` | string | `priority` | 负载均衡模式：`priority`（按优先级，主备式黏住最高优先级凭据）、`balanced`（按累计成功数 least-used 均衡）或 `round-robin`（真·轮询，在可用凭据间严格依次轮转，不看使用次数） |
-| `sessionAffinityTtlSecs` | number | `1800` | 仅 `round-robin` 模式生效的会话保持：同一会话（`metadata.user_id` 中的 session UUID；Codex 取 `prompt_cache_key` 等）在空闲该秒数内固定落到首次分配的凭据，避免相邻轮次交替路由到不同凭据、破坏上游前缀缓存。每次命中刷新计时；绑定凭据被禁用 / 不支持该模型 / RPM 打满时重新轮转并改绑。无会话标识的请求仍逐请求轮转。`0` = 关闭 |
+| `sessionAffinityTtlSecs` | number | `1800` | 仅 `round-robin` 模式生效的会话保持：同一会话（`metadata.user_id` 中的 session UUID + 首条 user 消息指纹；Codex 取 `prompt_cache_key` 等。Claude Code 主对话与子 agent 共用 UUID，靠首条消息区分，各自独立轮转）在空闲该秒数内固定落到首次分配的凭据，避免相邻轮次交替路由到不同凭据、破坏上游前缀缓存。每次命中刷新计时；绑定凭据被禁用 / 不支持该模型 / RPM 打满时重新轮转并改绑。无会话标识的请求仍逐请求轮转。`0` = 关闭 |
 | `credentialRpm` | number | `0` | 单凭据目标 RPM（60 秒滑动窗口内请求数）；达到上限时跳过该凭据并分流到其他凭据；**全部打满时向客户端返回 429**；`0` 表示不限制。作为 Opus/Sonnet/Haiku 未单独配置时的兜底值 |
 | `credentialRpmOpus` | number | - | 单凭据 Opus 模型专用 RPM，未配置时回退到 `credentialRpm` |
 | `credentialRpmSonnet` | number | - | 单凭据 Sonnet 模型专用 RPM，未配置时回退到 `credentialRpm` |

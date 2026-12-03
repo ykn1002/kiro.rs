@@ -499,13 +499,49 @@ pub(crate) fn extract_session_id(user_id: &str) -> Option<String> {
 
 /// 提取请求的会话标识，供 round-robin 会话保持做凭据粘滞
 ///
-/// 与 conversationId 同源（`metadata.user_id` 中的 session UUID），但提取不到时返回 None，
-/// 不像 conversationId 那样回退到随机 UUID（随机值无法跨轮复用，绑定没有意义）。
+/// 形如 `{session UUID}#{首条 user 消息指纹}`：
+/// - session UUID 与 conversationId 同源（`metadata.user_id`），提取不到时返回 None，
+///   不像 conversationId 那样回退到随机 UUID（随机值无法跨轮复用，绑定没有意义）。
+/// - Claude Code 的主对话与它派发的子 agent 共用同一个 session UUID，只看 UUID 会把它们
+///   全绑到同一凭据上，并发子 agent 时单凭据用量被拉高。它们的首条 user 消息不同
+///   （子 agent 的首条是派给它的任务），加上首条消息指纹即可各自独立轮转；
+///   同一条对话的后续轮次首条消息不变，仍落回同一凭据，不影响前缀缓存。
 pub(crate) fn request_session_key(req: &MessagesRequest) -> Option<String> {
-    req.metadata
+    let sid = req
+        .metadata
         .as_ref()
         .and_then(|m| m.user_id.as_deref())
-        .and_then(extract_session_id)
+        .and_then(extract_session_id)?;
+    match first_user_message_fingerprint(req) {
+        Some(fp) => Some(format!("{sid}#{fp}")),
+        None => Some(sid),
+    }
+}
+
+/// 首条 user 消息的内容指纹（SHA-256 前 16 个十六进制字符），无 user 消息时返回 None
+///
+/// 只取文本内容，忽略 `cache_control` 等元数据：Claude Code 会把 `cache_control`
+/// 打在最后几条消息上，首轮时首条消息带标记、后续轮次不带，直接哈希整段 JSON 会导致
+/// 第二轮指纹变化而改绑凭据。非文本块（图片等）只计入块类型。
+fn first_user_message_fingerprint(req: &MessagesRequest) -> Option<String> {
+    let first = req.messages.iter().find(|m| m.role == "user")?;
+    let mut hasher = Sha256::new();
+    match &first.content {
+        serde_json::Value::String(s) => hasher.update(s.as_bytes()),
+        serde_json::Value::Array(blocks) => {
+            for block in blocks {
+                let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                hasher.update(block_type.as_bytes());
+                hasher.update([0u8]);
+                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                    hasher.update(text.as_bytes());
+                }
+                hasher.update([0u8]);
+            }
+        }
+        other => hasher.update(other.to_string().as_bytes()),
+    }
+    Some(hex::encode(&hasher.finalize()[..8]))
 }
 
 /// 简单验证 UUID 格式（36 字符，包含 4 个连字符）
@@ -2467,6 +2503,66 @@ mod tests {
             tools.iter().any(|t| t.tool_specification.name == "read"),
             "tools 列表应包含 'read' 工具的占位符定义"
         );
+    }
+
+    fn session_key_request(messages: Vec<(&str, serde_json::Value)>) -> MessagesRequest {
+        let mut req = chunked_policy_test_request();
+        req.metadata = Some(super::super::types::Metadata {
+            user_id: Some(
+                "user_abc_account__session_8bb5523b-ec7c-4540-a9ca-beb6d79f1552".to_string(),
+            ),
+            continuation_id: None,
+        });
+        req.messages = messages
+            .into_iter()
+            .map(|(role, content)| super::super::types::Message {
+                role: role.to_string(),
+                content,
+            })
+            .collect();
+        req
+    }
+
+    #[test]
+    fn test_request_session_key_separates_subagents_sharing_session() {
+        // 主对话与子 agent 共用 session UUID，首条消息不同 → 会话标识不同
+        let main = session_key_request(vec![("user", serde_json::json!("帮我重构登录模块"))]);
+        let sub = session_key_request(vec![(
+            "user",
+            serde_json::json!("搜索所有调用 login() 的地方"),
+        )]);
+        let k_main = request_session_key(&main).unwrap();
+        let k_sub = request_session_key(&sub).unwrap();
+        assert!(k_main.starts_with("8bb5523b-ec7c-4540-a9ca-beb6d79f1552#"));
+        assert_ne!(k_main, k_sub);
+    }
+
+    #[test]
+    fn test_request_session_key_stable_across_turns() {
+        // 首轮首条消息带 cache_control，后续轮次不带且追加了新消息 → 会话标识不变
+        let turn1 = session_key_request(vec![(
+            "user",
+            serde_json::json!([{"type": "text", "text": "帮我重构登录模块", "cache_control": {"type": "ephemeral"}}]),
+        )]);
+        let turn2 = session_key_request(vec![
+            (
+                "user",
+                serde_json::json!([{"type": "text", "text": "帮我重构登录模块"}]),
+            ),
+            ("assistant", serde_json::json!("好的")),
+            (
+                "user",
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok", "cache_control": {"type": "ephemeral"}}]),
+            ),
+        ]);
+        assert_eq!(request_session_key(&turn1), request_session_key(&turn2));
+    }
+
+    #[test]
+    fn test_request_session_key_none_without_session() {
+        let mut req = session_key_request(vec![("user", serde_json::json!("hi"))]);
+        req.metadata = None;
+        assert_eq!(request_session_key(&req), None);
     }
 
     #[test]

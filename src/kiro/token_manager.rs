@@ -870,9 +870,19 @@ const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
 /// 会话保持表超过该条目数时，在插入前清理一次过期条目（防止长期运行无限增长）
 const SESSION_AFFINITY_PRUNE_THRESHOLD: usize = 256;
 
-/// 会话标识的日志短形式（只打前 8 个字符，便于排查又不刷屏）
-fn short_session(key: &str) -> &str {
-    key.get(..8).unwrap_or(key)
+/// 会话标识的日志短形式：session UUID 前 8 个字符 + 首条消息指纹前 8 个字符
+///
+/// 会话标识形如 `{uuid}#{指纹}`，同一 Claude Code 进程的主对话与子 agent 共用 UUID、
+/// 指纹不同，日志里需要两段都能区分。
+fn short_session(key: &str) -> String {
+    match key.split_once('#') {
+        Some((sid, fp)) => format!(
+            "{}#{}",
+            sid.get(..8).unwrap_or(sid),
+            fp.get(..8).unwrap_or(fp)
+        ),
+        None => key.get(..8).unwrap_or(key).to_string(),
+    }
 }
 /// 统计数据持久化防抖间隔
 const STATS_SAVE_DEBOUNCE: StdDuration = StdDuration::from_secs(30);
