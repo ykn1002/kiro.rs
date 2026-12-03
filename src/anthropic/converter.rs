@@ -1241,21 +1241,53 @@ fn build_kiro_image(media_type: &str, data: &str) -> Result<KiroImage, String> {
         Err(reason)
     };
 
-    if data.len() > MAX_IMAGE_BASE64_LEN {
+    if data.len() > MAX_SHRINK_INPUT_BASE64_LEN {
         return reject(format!(
+            "图片过大（base64 {} 字节，上限 {} 字节，超过 {} 字节不尝试压缩）",
+            data.len(),
+            MAX_IMAGE_BASE64_LEN,
+            MAX_SHRINK_INPUT_BASE64_LEN
+        ));
+    }
+    // 超过上游大小上限时，后续校验失败的原因前面要带上「过大」，便于排查
+    let too_large = (data.len() > MAX_IMAGE_BASE64_LEN).then(|| {
+        format!(
             "图片过大（base64 {} 字节，上限 {} 字节）",
             data.len(),
             MAX_IMAGE_BASE64_LEN
-        ));
-    }
+        )
+    });
+    let with_size = |reason: String| match &too_large {
+        Some(size) => format!("{size}，且{reason}"),
+        None => reason,
+    };
     let Some(bytes) = decode_base64(data) else {
-        return reject("图片 base64 数据无法解码".to_string());
+        return reject(with_size("图片 base64 数据无法解码".to_string()));
     };
     let Some(format) = sniff_image_format(&bytes) else {
-        return reject("图片实际内容不是 jpeg/png/gif/webp".to_string());
+        return reject(with_size("图片实际内容不是 jpeg/png/gif/webp".to_string()));
     };
-    if let Err(reason) = validate_image_bytes(format, &bytes) {
-        return reject(format!("{format} 图片{reason}"));
+    let dims = match validate_image_bytes(format, &bytes) {
+        Ok(dims) => dims,
+        Err(reason) => return reject(with_size(format!("{format} 图片{reason}"))),
+    };
+
+    // 结构完好但超过上游大小 / 尺寸上限：先压缩再发，压不下去才丢弃
+    let too_wide = dims
+        .filter(|&(w, h)| w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION)
+        .map(|(w, h)| format!("尺寸 {w}x{h} 超过上限 {MAX_IMAGE_DIMENSION}px"));
+    if let Some(over) = too_large.clone().or(too_wide) {
+        tracing::info!(
+            format,
+            base64_len = data.len(),
+            ?dims,
+            reason = %over,
+            "图片超过上游上限，尝试缩放压缩"
+        );
+        return match shrink_image_cached(&bytes) {
+            Ok(image) => Ok(image),
+            Err(e) => reject(format!("{over}，且压缩失败：{e}")),
+        };
     }
 
     if get_image_format(media_type) == Some(format) {
@@ -1321,37 +1353,223 @@ fn decode_base64(data: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 校验图片尺寸与结构完整性（上游对截断 / 损坏的图片返回 `IMAGE_FORMAT_UNSUPPORTED`）
+/// 校验图片结构完整性（上游对截断 / 损坏的图片返回 `IMAGE_FORMAT_UNSUPPORTED`）
 ///
-/// 返回 `Err(原因)`，原因不含格式名（由调用方拼接）。
-fn validate_image_bytes(format: &str, bytes: &[u8]) -> Result<(), String> {
-    let check_dims = |w: u32, h: u32| {
-        if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
-            Err(format!("尺寸 {w}x{h} 超过上限 {MAX_IMAGE_DIMENSION}px"))
-        } else {
-            Ok(())
-        }
-    };
+/// 返回 `Ok(Some((宽, 高)))`；webp 不解析，返回 `Ok(None)`。
+/// `Err(原因)` 的原因不含格式名（由调用方拼接）。尺寸是否超限由调用方判断。
+fn validate_image_bytes(format: &str, bytes: &[u8]) -> Result<Option<(u32, u32)>, String> {
     match format {
-        "png" => {
-            let (w, h) = validate_png(bytes)?;
-            check_dims(w, h)
-        }
-        "jpeg" => {
-            let (w, h) = validate_jpeg(bytes)?;
-            check_dims(w, h)
-        }
+        "png" => validate_png(bytes).map(Some),
+        "jpeg" => validate_jpeg(bytes).map(Some),
         "gif" => {
             if bytes.len() < 10 {
                 return Err("数据不完整".to_string());
             }
             let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
             let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-            check_dims(w, h)
+            Ok(Some((w, h)))
         }
         // webp 结构较复杂，交给上游判断（失败由 provider 兜底）
-        _ => Ok(()),
+        _ => Ok(None),
     }
+}
+
+/// 超过此 base64 长度的图片不尝试压缩，直接丢弃（避免解码超大图占满内存）
+const MAX_SHRINK_INPUT_BASE64_LEN: usize = 40 * 1024 * 1024;
+/// 压缩后长边上限（magpie 取值：Kiro Web 端上限，也高于 Claude 实际查看的分辨率）
+const SHRINK_MAX_EDGE: u32 = 2000;
+/// 逐级缩小时长边下限，再小就放弃
+const SHRINK_MIN_EDGE: u32 = 256;
+/// 解码时允许分配的内存上限
+const SHRINK_MAX_ALLOC: u64 = 512 * 1024 * 1024;
+
+/// 压缩结果缓存最多保留的条目数
+const SHRINK_CACHE_MAX_ENTRIES: usize = 16;
+/// 压缩结果缓存占用的 base64 总字节上限
+const SHRINK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// 压缩结果缓存：原图 sha256 → 压缩结果（成功或失败原因），按最近使用排序（末尾最新）
+///
+/// 历史消息里的图片每轮都会重新发送，没有缓存的话同一张大图每轮都要重新解码、缩放、编码。
+/// 压缩输出是确定的，缓存不影响上游前缀缓存。失败结果也缓存，避免每轮重试注定失败的压缩。
+struct ShrinkCache {
+    entries: std::collections::VecDeque<([u8; 32], Result<KiroImage, String>)>,
+    bytes: usize,
+}
+
+fn shrink_cache() -> &'static parking_lot::Mutex<ShrinkCache> {
+    static CACHE: OnceLock<parking_lot::Mutex<ShrinkCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        parking_lot::Mutex::new(ShrinkCache {
+            entries: std::collections::VecDeque::new(),
+            bytes: 0,
+        })
+    })
+}
+
+fn shrink_entry_bytes(result: &Result<KiroImage, String>) -> usize {
+    match result {
+        Ok(image) => image.source.bytes.len(),
+        Err(reason) => reason.len(),
+    }
+}
+
+/// 带缓存的 [`shrink_image`]
+///
+/// 并发请求同一张未缓存的图片时可能各压一次，结果相同，只是多耗一次 CPU，可以接受；
+/// 压缩期间不持有锁。
+fn shrink_image_cached(bytes: &[u8]) -> Result<KiroImage, String> {
+    let key: [u8; 32] = Sha256::digest(bytes).into();
+    let short_key = || hex::encode(&key[..6]);
+
+    {
+        let mut cache = shrink_cache().lock();
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            let entry = cache.entries.remove(pos).expect("position 有效");
+            let result = entry.1.clone();
+            cache.entries.push_back(entry);
+            tracing::debug!(
+                key = %short_key(),
+                ok = result.is_ok(),
+                cached_entries = cache.entries.len(),
+                "图片压缩命中缓存"
+            );
+            return result;
+        }
+    }
+
+    let result = shrink_image(bytes);
+    let size = shrink_entry_bytes(&result);
+
+    let mut cache = shrink_cache().lock();
+    cache.entries.push_back((key, result.clone()));
+    cache.bytes += size;
+    let mut evicted = 0;
+    while cache.entries.len() > SHRINK_CACHE_MAX_ENTRIES
+        || (cache.bytes > SHRINK_CACHE_MAX_BYTES && cache.entries.len() > 1)
+    {
+        if let Some((_, old)) = cache.entries.pop_front() {
+            cache.bytes -= shrink_entry_bytes(&old);
+            evicted += 1;
+        }
+    }
+    tracing::debug!(
+        key = %short_key(),
+        ok = result.is_ok(),
+        cached_entries = cache.entries.len(),
+        cached_bytes = cache.bytes,
+        evicted,
+        "图片压缩结果已写入缓存"
+    );
+    result
+}
+
+/// 把超过上游上限的图片缩放 / 转码到上限以内
+///
+/// 依次尝试（与 magpie 一致）：长边缩到 2000px 并保持原格式（jpeg 用质量 85，其余存 png）
+/// → 同尺寸 jpeg 质量 80 → 长边每次缩小到 0.7 倍、jpeg 质量 75，直到 256px。
+/// 第一次满足 base64 ≤ 5MB 即返回。转 jpeg 时透明像素按白底合成。
+fn shrink_image(bytes: &[u8]) -> Result<KiroImage, String> {
+    use image::{ImageFormat, ImageReader, Limits, imageops::FilterType};
+
+    let started = std::time::Instant::now();
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别格式：{e}"))?;
+    let source_format = reader.format();
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(SHRINK_MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("无法解码：{e}"))?;
+    let (w, h) = (img.width(), img.height());
+    let long = w.max(h);
+    tracing::debug!(
+        width = w,
+        height = h,
+        ?source_format,
+        decode_ms = started.elapsed().as_millis() as u64,
+        "待压缩图片解码完成"
+    );
+
+    let first_edge = long.min(SHRINK_MAX_EDGE);
+    let keep_jpeg = source_format == Some(ImageFormat::Jpeg);
+    // (长边, 是否转 jpeg, jpeg 质量)
+    let mut tries = vec![(first_edge, keep_jpeg, 85u8), (first_edge, true, 80)];
+    let mut edge = first_edge as f64 * 0.7;
+    while edge >= SHRINK_MIN_EDGE as f64 {
+        tries.push((edge.round() as u32, true, 75));
+        edge *= 0.7;
+    }
+
+    for (edge, as_jpeg, quality) in tries {
+        let resized = if edge < long {
+            img.resize(edge, edge, FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let mut out = Vec::new();
+        let encoded = if as_jpeg {
+            let rgb = flatten_on_white(&resized);
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb)
+        } else {
+            resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
+        };
+        if let Err(e) = encoded {
+            tracing::warn!(edge, as_jpeg, quality, error = %e, "图片编码失败，尝试下一档");
+            continue;
+        }
+        let b64_len = out.len().div_ceil(3) * 4;
+        let format = if as_jpeg { "jpeg" } else { "png" };
+        tracing::debug!(edge, format, quality, base64_len = b64_len, "图片压缩尝试");
+        if b64_len <= MAX_IMAGE_BASE64_LEN {
+            tracing::info!(
+                from = %format!("{w}x{h}"),
+                to = %format!("{}x{}", resized.width(), resized.height()),
+                format,
+                quality,
+                original_bytes = bytes.len(),
+                base64_len = b64_len,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "图片已压缩到上游上限以内"
+            );
+            return Ok(KiroImage::from_base64(format, encode_base64(&out)));
+        }
+    }
+    Err(format!(
+        "缩到 {SHRINK_MIN_EDGE}px 仍超过 {MAX_IMAGE_BASE64_LEN} 字节"
+    ))
+}
+
+/// 去掉透明通道：按 alpha 与白底合成（jpeg 不支持透明）
+fn flatten_on_white(img: &image::DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let blend = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+        image::Rgb([blend(r), blend(g), blend(b)])
+    })
+}
+
+/// 标准 base64 编码（带 `=` 填充）
+fn encode_base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// 逐块校验 PNG：每块 CRC 正确、首块为 IHDR、以 IEND 结束；返回 (宽, 高)
@@ -3409,18 +3627,123 @@ mod tests {
 
     #[test]
     fn test_build_kiro_image_rejects_oversized() {
-        // 宽度 8001px 的 PNG：改写 IHDR 宽度并重算 CRC
+        // 宽度 8001px 的 PNG（只改了 IHDR，像素数据解不出来）：压缩失败 → 丢弃
         let mut png = decode_base64(TEST_PNG).unwrap();
         png[16..20].copy_from_slice(&8001u32.to_be_bytes());
         let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&png[12..29]);
         png[29..33].copy_from_slice(&crc.to_be_bytes());
         let err = build_kiro_image("image/png", &b64_encode(&png)).unwrap_err();
-        assert!(err.contains("8001x4"), "{err}");
+        assert!(err.contains("8001x4") && err.contains("压缩失败"), "{err}");
 
-        // base64 超过 5MB
+        // base64 超过 5MB 且不是图片 → 丢弃，原因带上「过大」
         let big = "A".repeat(MAX_IMAGE_BASE64_LEN + 1);
         let err = build_kiro_image("image/png", &big).unwrap_err();
         assert!(err.contains("过大"), "{err}");
+
+        // 超过压缩输入上限 → 直接丢弃
+        let huge = "A".repeat(MAX_SHRINK_INPUT_BASE64_LEN + 1);
+        let err = build_kiro_image("image/png", &huge).unwrap_err();
+        assert!(err.contains("不尝试压缩"), "{err}");
+    }
+
+    /// 生成一张 PNG（噪点，难以压缩）
+    fn noisy_png(w: u32, h: u32, alpha: bool) -> Vec<u8> {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        let img = if alpha {
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |_, _| {
+                image::Rgba([next(), next(), next(), next()])
+            }))
+        } else {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |_, _| {
+                image::Rgb([next(), next(), next()])
+            }))
+        };
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn test_build_kiro_image_shrinks_oversized_png() {
+        // 1400x1400 噪点 RGBA PNG，base64 超过 5MB
+        let png = noisy_png(1400, 1400, true);
+        let data = b64_encode(&png);
+        assert!(data.len() > MAX_IMAGE_BASE64_LEN);
+
+        let img = build_kiro_image("image/png", &data).unwrap();
+        assert!(img.source.bytes.len() <= MAX_IMAGE_BASE64_LEN);
+        assert_eq!(img.format, "jpeg");
+        let bytes = decode_base64(&img.source.bytes).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert!(decoded.width().max(decoded.height()) <= SHRINK_MAX_EDGE);
+    }
+
+    #[test]
+    fn test_build_kiro_image_shrinks_too_wide_png() {
+        // 9000x10 的 PNG：体积小但宽度超过 8000px → 长边缩到 2000，保持 png
+        let png = noisy_png(9000, 10, false);
+        let img = build_kiro_image("image/png", &b64_encode(&png)).unwrap();
+        assert_eq!(img.format, "png");
+        let decoded = image::load_from_memory(&decode_base64(&img.source.bytes).unwrap()).unwrap();
+        assert_eq!(decoded.width(), SHRINK_MAX_EDGE);
+    }
+
+    #[test]
+    fn test_shrink_image_cached_reuses_result() {
+        // 9001x7 的 PNG，尺寸独有，避免与其他测试共用缓存条目
+        let png = noisy_png(9001, 7, false);
+        let key: [u8; 32] = Sha256::digest(&png).into();
+        let in_cache = || shrink_cache().lock().entries.iter().any(|(k, _)| *k == key);
+        assert!(!in_cache());
+
+        let first = shrink_image_cached(&png).unwrap();
+        assert!(in_cache());
+        let second = shrink_image_cached(&png).unwrap();
+        assert_eq!(first.source.bytes, second.source.bytes);
+
+        // 失败结果同样缓存
+        let bad = b"not an image at all".to_vec();
+        assert!(shrink_image_cached(&bad).is_err());
+        let bad_key: [u8; 32] = Sha256::digest(&bad).into();
+        assert!(
+            shrink_cache()
+                .lock()
+                .entries
+                .iter()
+                .any(|(k, r)| *k == bad_key && r.is_err())
+        );
+
+        let cache = shrink_cache().lock();
+        assert!(cache.entries.len() <= SHRINK_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            cache.bytes,
+            cache
+                .entries
+                .iter()
+                .map(|(_, r)| shrink_entry_bytes(r))
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn test_encode_base64_matches_test_helper() {
+        for bytes in [
+            &b""[..],
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            &[0xFF, 0x00, 0x80][..],
+        ] {
+            assert_eq!(encode_base64(bytes), b64_encode(bytes));
+        }
     }
 
     fn msg(role: &str, content: serde_json::Value) -> super::super::types::Message {
