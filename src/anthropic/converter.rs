@@ -806,17 +806,21 @@ fn convert_request_inner(
         return Err(ConversionError::EmptyMessages);
     }
 
+    // 2.4. messages 中的 role=system（Claude Code 的环境上下文、hook 附加上下文）并入相邻 user，
+    // 否则会被下面的 prefill 截断或 build_history 跳过而静默丢失
+    let folded = fold_system_messages(&req.messages);
+    let all_messages: &[_] = folded.as_deref().unwrap_or(&req.messages);
+
     // 2.5. 预处理 prefill：如果末尾是 assistant，静默丢弃并截断到最后一条 user
-    let messages: &[_] = if req.messages.last().is_some_and(|m| m.role != "user") {
+    let messages: &[_] = if all_messages.last().is_some_and(|m| m.role != "user") {
         tracing::info!("检测到末尾 assistant 消息（prefill），静默丢弃");
-        let last_user_idx = req
-            .messages
+        let last_user_idx = all_messages
             .iter()
             .rposition(|m| m.role == "user")
             .ok_or(ConversionError::EmptyMessages)?;
-        &req.messages[..=last_user_idx]
+        &all_messages[..=last_user_idx]
     } else {
-        &req.messages
+        all_messages
     };
 
     // 3. 生成会话 ID 和代理 ID
@@ -917,6 +921,175 @@ fn convert_request_inner(
         conversation_state,
         tool_name_map,
     })
+}
+
+/// system 上下文单独成轮时，占位的 assistant 回复（与 Kiro IDE / magpie 一致）
+const SYSTEM_CONTEXT_ACK: &str = "Understood.";
+
+/// 消息 content 中是否含指定类型的块
+fn content_has_block(content: &serde_json::Value, types: &[&str]) -> bool {
+    content.as_array().is_some_and(|arr| {
+        arr.iter().any(|b| {
+            b.get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| types.contains(&t))
+        })
+    })
+}
+
+/// 把 messages 中 `role: "system"` 的消息转成 Kiro 能接受的 user/assistant 形态
+///
+/// Claude Code 会在 messages 里夹带 system 角色消息（环境上下文、PreToolUse hook 的
+/// additional context 等），Kiro 只认 user/assistant 交替。处理规则（参考 magpie 的 contextFirst）：
+/// - 内容包进 `<system-reminder>`（与 Claude Code 自己注入上下文的方式一致）
+/// - 紧跟在用户提问之后的 system：挪到这段提问前面单独成一轮，
+///   以 assistant `"Understood."` 回应，让用户的问题仍是被回答的那条消息
+/// - 提问里带 tool_result、或提问前一条 assistant 发起了 tool_use 时不挪
+///   （不能把工具调用与结果拆开），改为追加到前一条 user 末尾
+/// - 前面不是 user（如跟在 assistant 后）：暂存并前置到下一条 user；之后没有 user 则单独成一条 user
+///
+/// 没有 system 消息时返回 `None`（零拷贝）。
+fn fold_system_messages(messages: &[super::types::Message]) -> Option<Vec<super::types::Message>> {
+    use super::types::Message as AnthropicMessage;
+
+    if !messages.iter().any(|m| m.role == "system") {
+        return None;
+    }
+
+    let to_blocks = |content: &serde_json::Value| -> Vec<serde_json::Value> {
+        match content {
+            serde_json::Value::String(s) => vec![serde_json::json!({"type": "text", "text": s})],
+            serde_json::Value::Array(arr) => arr.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let push_blocks = |msg: &mut AnthropicMessage, blocks: Vec<serde_json::Value>, front: bool| {
+        let mut merged = to_blocks(&msg.content);
+        if front {
+            merged.splice(0..0, blocks);
+        } else {
+            merged.extend(blocks);
+        }
+        msg.content = serde_json::Value::Array(merged);
+    };
+    let user_of = |blocks: Vec<serde_json::Value>| AnthropicMessage {
+        role: "user".to_string(),
+        content: serde_json::Value::Array(blocks),
+    };
+
+    let mut out: Vec<AnthropicMessage> = Vec::with_capacity(messages.len() + 2);
+    let mut pending: Vec<serde_json::Value> = Vec::new();
+    let (mut moved, mut appended, mut prepended, mut standalone, mut empty) = (0, 0, 0, 0, 0);
+
+    let mut idx = 0;
+    while idx < messages.len() {
+        if messages[idx].role == "system" {
+            // 收集连续的一段 system 消息
+            let mut blocks = Vec::new();
+            while idx < messages.len() && messages[idx].role == "system" {
+                match system_message_block(&messages[idx].content) {
+                    Some(block) => blocks.push(block),
+                    None => {
+                        empty += 1;
+                        tracing::debug!(index = idx, "messages 中的 system 消息无文本内容，跳过");
+                    }
+                }
+                idx += 1;
+            }
+            if blocks.is_empty() {
+                continue;
+            }
+
+            // out 末尾连续的 user 消息即这段 system 跟随的「提问」
+            let mut start = out.len();
+            while start > 0 && out[start - 1].role == "user" {
+                start -= 1;
+            }
+            let has_question = start < out.len();
+            let question_has_tool_result = out[start..]
+                .iter()
+                .any(|m| content_has_block(&m.content, &["tool_result"]));
+            let follows_tool_use = start > 0
+                && out[start - 1].role == "assistant"
+                && content_has_block(&out[start - 1].content, &["tool_use", "server_tool_use"]);
+
+            if has_question && !question_has_tool_result && !follows_tool_use {
+                moved += blocks.len();
+                tracing::debug!(
+                    insert_at = start,
+                    question_len = out.len() - start,
+                    "system 上下文挪到提问之前单独成轮"
+                );
+                let ack = AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: serde_json::Value::String(SYSTEM_CONTEXT_ACK.to_string()),
+                };
+                out.splice(start..start, [user_of(blocks), ack]);
+            } else if has_question {
+                appended += blocks.len();
+                tracing::debug!(
+                    question_has_tool_result,
+                    follows_tool_use,
+                    "system 上下文涉及工具调用，追加到前一条 user 末尾"
+                );
+                push_blocks(out.last_mut().unwrap(), blocks, false);
+            } else {
+                pending.extend(blocks);
+            }
+            continue;
+        }
+
+        let mut msg = messages[idx].clone();
+        idx += 1;
+        if !pending.is_empty() {
+            let blocks = std::mem::take(&mut pending);
+            if msg.role == "user" {
+                prepended += blocks.len();
+                push_blocks(&mut msg, blocks, true);
+            } else {
+                standalone += blocks.len();
+                out.push(user_of(blocks));
+            }
+        }
+        out.push(msg);
+    }
+    if !pending.is_empty() {
+        standalone += pending.len();
+        out.push(user_of(pending));
+    }
+
+    tracing::info!(
+        moved,
+        appended,
+        prepended,
+        standalone,
+        empty,
+        "messages 中的 system 消息已并入 user 消息（包进 <system-reminder>）"
+    );
+    Some(out)
+}
+
+/// 取 system 消息的文本并包进 `<system-reminder>`，无文本时返回 `None`
+fn system_message_block(content: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wrapped = if trimmed.starts_with("<system-reminder>") {
+        trimmed.to_string()
+    } else {
+        format!("<system-reminder>\n{trimmed}\n</system-reminder>")
+    };
+    Some(serde_json::json!({"type": "text", "text": wrapped}))
 }
 
 /// 确定聊天触发类型
@@ -3248,6 +3421,186 @@ mod tests {
         let big = "A".repeat(MAX_IMAGE_BASE64_LEN + 1);
         let err = build_kiro_image("image/png", &big).unwrap_err();
         assert!(err.contains("过大"), "{err}");
+    }
+
+    fn msg(role: &str, content: serde_json::Value) -> super::super::types::Message {
+        super::super::types::Message {
+            role: role.to_string(),
+            content,
+        }
+    }
+
+    fn system_message_request(messages: Vec<super::super::types::Message>) -> MessagesRequest {
+        let mut req = chunked_policy_test_request();
+        req.tools = None;
+        req.messages = messages;
+        req
+    }
+
+    #[test]
+    fn test_fold_system_messages_none_without_system() {
+        let messages = vec![msg("user", serde_json::json!("hi"))];
+        assert!(fold_system_messages(&messages).is_none());
+    }
+
+    /// history + current 依次展开为 (role, content)
+    fn turns(result: &ConversionResult) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = result
+            .conversation_state
+            .history
+            .iter()
+            .map(|m| match m {
+                Message::User(u) => ("user", u.user_input_message.content.clone()),
+                Message::Assistant(a) => {
+                    ("assistant", a.assistant_response_message.content.clone())
+                }
+            })
+            .collect();
+        out.push((
+            "user",
+            result
+                .conversation_state
+                .current_message
+                .user_input_message
+                .content
+                .clone(),
+        ));
+        out
+    }
+
+    const ENV_WRAPPED: &str = "<system-reminder>\nENV_CONTEXT\n</system-reminder>";
+
+    #[test]
+    fn test_trailing_system_message_goes_before_question() {
+        // Claude Code 项目会话：[user, system]，system 为环境上下文
+        let req = system_message_request(vec![
+            msg("user", serde_json::json!("USER_QUESTION")),
+            msg("system", serde_json::json!("ENV_CONTEXT")),
+        ]);
+        let result = convert_request(&req).unwrap();
+        let t = turns(&result);
+        let n = t.len();
+        assert_eq!(t[n - 3], ("user", ENV_WRAPPED.to_string()));
+        assert_eq!(t[n - 2], ("assistant", SYSTEM_CONTEXT_ACK.to_string()));
+        assert_eq!(t[n - 1], ("user", "USER_QUESTION".to_string()));
+    }
+
+    #[test]
+    fn test_system_message_after_later_question_goes_before_it_only() {
+        let req = system_message_request(vec![
+            msg("user", serde_json::json!("first")),
+            msg("assistant", serde_json::json!("answer")),
+            msg(
+                "user",
+                serde_json::json!([{"type": "text", "text": "second"}]),
+            ),
+            msg(
+                "system",
+                serde_json::json!([{"type": "text", "text": "ENV_CONTEXT"}]),
+            ),
+        ]);
+        let result = convert_request(&req).unwrap();
+        let t = turns(&result);
+        let n = t.len();
+        assert_eq!(
+            &t[n - 5..],
+            &[
+                ("user", "first".to_string()),
+                ("assistant", "answer".to_string()),
+                ("user", ENV_WRAPPED.to_string()),
+                ("assistant", SYSTEM_CONTEXT_ACK.to_string()),
+                ("user", "second".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_system_message_after_tool_result_stays_with_it() {
+        let req = system_message_request(vec![
+            msg("user", serde_json::json!("list files")),
+            msg(
+                "assistant",
+                serde_json::json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]),
+            ),
+            msg(
+                "user",
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}]),
+            ),
+            msg(
+                "system",
+                serde_json::json!([{"type": "text", "text": "HOOK_CONTEXT", "cache_control": {"type": "ephemeral"}}]),
+            ),
+        ]);
+        let result = convert_request(&req).unwrap();
+        let current = &result.conversation_state.current_message.user_input_message;
+        assert_eq!(current.user_input_message_context.tool_results.len(), 1);
+        assert!(
+            current.content.contains("HOOK_CONTEXT"),
+            "{}",
+            current.content
+        );
+    }
+
+    #[test]
+    fn test_system_message_after_tool_use_question_is_appended() {
+        // 提问前一条 assistant 发起了 tool_use（结果未发回）：不挪，追加到提问末尾
+        let req = system_message_request(vec![
+            msg("user", serde_json::json!("list files")),
+            msg(
+                "assistant",
+                serde_json::json!([{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]),
+            ),
+            msg("user", serde_json::json!("go on")),
+            msg("system", serde_json::json!("ENV_CONTEXT")),
+        ]);
+        let result = convert_request(&req).unwrap();
+        let t = turns(&result);
+        assert!(t.iter().all(|(_, c)| c != SYSTEM_CONTEXT_ACK), "{t:?}");
+        let last = &t.last().unwrap().1;
+        assert!(
+            last.starts_with("go on") && last.contains("ENV_CONTEXT"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn test_system_message_without_question_is_kept() {
+        let req = system_message_request(vec![
+            msg("system", serde_json::json!("LEADING_CONTEXT")),
+            msg("user", serde_json::json!("first")),
+            msg("assistant", serde_json::json!("answer")),
+            msg("system", serde_json::json!("AFTER_ASSISTANT")),
+            msg("user", serde_json::json!("second")),
+            msg("system", serde_json::json!("")),
+        ]);
+        let result = convert_request(&req).unwrap();
+        let t = turns(&result);
+        let body = format!("{t:?}");
+        // 开头的 system 没有可挪的提问 → 前置到下一条 user
+        assert!(body.find("LEADING_CONTEXT").unwrap() < body.find("first").unwrap());
+        // 跟在 assistant 后 → 前置到下一条 user
+        let last = &t.last().unwrap().1;
+        assert!(
+            last.starts_with("<system-reminder>\nAFTER_ASSISTANT"),
+            "{last}"
+        );
+        assert!(last.ends_with("second"), "{last}");
+    }
+
+    #[test]
+    fn test_system_message_folding_keeps_prefix_stable() {
+        // 第 2 轮在第 1 轮消息后追加 → 第 2 轮历史以第 1 轮发出的全部轮次开头，前缀缓存可命中
+        let turn1 = vec![
+            msg("user", serde_json::json!("q1")),
+            msg("system", serde_json::json!("ENV")),
+        ];
+        let mut turn2 = turn1.clone();
+        turn2.push(msg("assistant", serde_json::json!("a1")));
+        turn2.push(msg("user", serde_json::json!("q2")));
+
+        let t1 = turns(&convert_request(&system_message_request(turn1)).unwrap());
+        let t2 = turns(&convert_request(&system_message_request(turn2)).unwrap());
+        assert_eq!(&t2[..t1.len()], &t1[..]);
     }
 
     #[test]
