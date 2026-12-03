@@ -251,6 +251,8 @@ pub async fn build(opts: RunOptions) -> Result<Server, StartupError> {
     )
     .map_err(|e| StartupError::TokenManager(e.to_string()))?;
     let token_manager = Arc::new(token_manager);
+    // round-robin 新会话按剩余额度加权：后台定时刷新各凭据剩余额度
+    token_manager.spawn_remaining_quota_refresher();
 
     // 模型统计与监控时间序列落盘（与凭证同目录）
     model_stats::global().init_path(

@@ -856,6 +856,15 @@ pub struct MultiTokenManager {
     /// 同一会话固定落到同一凭据，避免交替路由破坏上游前缀缓存。
     /// 锁顺序：总是在持有 `entries` 锁之后获取，不可反向。
     session_affinity: Mutex<HashMap<String, (u64, Instant)>>,
+    /// 各凭据最近一次查询到的剩余额度（credits），来自上游 getUsageLimits
+    ///
+    /// round-robin 新会话按剩余额度加权轮转，让各凭据大致同时用完。
+    /// 由 `get_usage_limits_for`（Admin 查余额 / 后台定时刷新）写入。
+    remaining_quota: Mutex<HashMap<u64, f64>>,
+    /// 平滑加权轮转的当前权重状态（凭据 id → current weight）
+    ///
+    /// 锁顺序：总是在持有 `entries` 锁之后获取，不可反向。
+    wrr_current: Mutex<HashMap<u64, f64>>,
     /// 最近一次统计持久化时间（用于 debounce）
     last_stats_save_at: Mutex<Option<Instant>>,
     /// 统计数据是否有未落盘更新
@@ -1010,6 +1019,8 @@ impl MultiTokenManager {
             load_balancing_mode: Mutex::new(load_balancing_mode),
             round_robin_cursor: AtomicU64::new(0),
             session_affinity: Mutex::new(HashMap::new()),
+            remaining_quota: Mutex::new(HashMap::new()),
+            wrr_current: Mutex::new(HashMap::new()),
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
             model_rpm_windows: Mutex::new(HashMap::new()),
@@ -1189,10 +1200,18 @@ impl MultiTokenManager {
 
                 let mut ordered: Vec<&CredentialEntry> = available.clone();
                 ordered.sort_by_key(|e| (e.credentials.priority, e.id));
-                let n = ordered.len() as u64;
-                // fetch_add 返回旧值，对当前候选数取模得到本次索引
-                let idx = (self.round_robin_cursor.fetch_add(1, Ordering::Relaxed) % n) as usize;
-                let entry = ordered[idx];
+                let entry = if session.is_some() {
+                    // 新会话：按剩余额度平滑加权轮转，剩余多的凭据分到更多新会话，
+                    // 各凭据大致同时用完；交错分配，并发子 agent 不会扎堆到同一凭据
+                    self.pick_weighted_by_remaining(&ordered)
+                } else {
+                    // 无会话请求：逐请求等权轮转
+                    let n = ordered.len() as u64;
+                    // fetch_add 返回旧值，对当前候选数取模得到本次索引
+                    let idx =
+                        (self.round_robin_cursor.fetch_add(1, Ordering::Relaxed) % n) as usize;
+                    ordered[idx]
+                };
 
                 if let Some(key) = session {
                     let ttl = StdDuration::from_secs(ttl_secs);
@@ -2482,6 +2501,17 @@ impl MultiTokenManager {
         )
         .await?;
 
+        // 记录剩余额度，供 round-robin 新会话按剩余额度加权轮转
+        let remaining = (usage_limits.usage_limit() - usage_limits.current_usage()).max(0.0);
+        self.remaining_quota.lock().insert(id, remaining);
+        tracing::debug!(
+            credential_id = id,
+            remaining,
+            usage_limit = usage_limits.usage_limit(),
+            current_usage = usage_limits.current_usage(),
+            "更新凭据剩余额度（round-robin 新会话加权用）"
+        );
+
         // 更新订阅等级到凭据（仅在发生变化时持久化）
         if let Some(subscription_title) = usage_limits.subscription_title() {
             let changed = {
@@ -2513,6 +2543,104 @@ impl MultiTokenManager {
         }
 
         Ok(usage_limits)
+    }
+
+    /// 在候选凭据中按剩余额度做平滑加权轮转（nginx smooth WRR），返回选中的凭据
+    ///
+    /// - 权重 = 最近一次查询到的剩余额度；未查到的凭据取已知凭据的平均值，全部未知时等权
+    ///   （等权时退化为按 `ordered` 顺序依次轮转）
+    /// - 平滑加权保证交错分配（如 3:2 → 2,3,2,3,2），连续的新会话不会扎堆到同一凭据
+    /// - `ordered` 须已按 `(priority, id)` 排序，权重相同时取靠前者，保证结果稳定
+    fn pick_weighted_by_remaining<'a>(
+        &self,
+        ordered: &[&'a CredentialEntry],
+    ) -> &'a CredentialEntry {
+        let quota = self.remaining_quota.lock();
+        let known: Vec<f64> = ordered
+            .iter()
+            .filter_map(|e| quota.get(&e.id).copied())
+            .collect();
+        let fallback = if known.is_empty() {
+            1.0
+        } else {
+            known.iter().sum::<f64>() / known.len() as f64
+        };
+        let mut weights: Vec<(u64, f64)> = ordered
+            .iter()
+            .map(|e| (e.id, quota.get(&e.id).copied().unwrap_or(fallback).max(0.0)))
+            .collect();
+        drop(quota);
+        // 全部为 0（理论上额度耗尽的凭据会被禁用，不应出现）时退化为等权
+        if weights.iter().all(|(_, w)| *w <= 0.0) {
+            weights.iter_mut().for_each(|(_, w)| *w = 1.0);
+        }
+        let total: f64 = weights.iter().map(|(_, w)| *w).sum();
+
+        let mut current = self.wrr_current.lock();
+        // 清掉已不在候选中的凭据状态，避免其累积值在重新出现时造成突发
+        current.retain(|id, _| weights.iter().any(|(wid, _)| wid == id));
+        let mut best_idx = 0;
+        let mut best_val = f64::NEG_INFINITY;
+        for (i, (id, w)) in weights.iter().enumerate() {
+            let c = current.entry(*id).or_insert(0.0);
+            *c += *w;
+            if *c > best_val {
+                best_val = *c;
+                best_idx = i;
+            }
+        }
+        let picked = weights[best_idx].0;
+        if let Some(c) = current.get_mut(&picked) {
+            *c -= total;
+        }
+        tracing::debug!(
+            weights = ?weights,
+            picked,
+            "round-robin 新会话按剩余额度加权轮转"
+        );
+        ordered[best_idx]
+    }
+
+    /// 启动后台任务：定时刷新各 Kiro 凭据的剩余额度（供 round-robin 新会话加权）
+    ///
+    /// 仅在 round-robin 模式且开启会话保持时刷新，其他情况空转不请求上游。
+    /// 启动 30 秒后首次刷新，之后每 10 分钟一次；单个凭据失败只记日志。
+    pub fn spawn_remaining_quota_refresher(self: &Arc<Self>) {
+        const FIRST_DELAY: StdDuration = StdDuration::from_secs(30);
+        const INTERVAL: StdDuration = StdDuration::from_secs(600);
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_DELAY).await;
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    tracing::debug!("MultiTokenManager 已释放，停止剩余额度刷新任务");
+                    return;
+                };
+                let enabled = manager.load_balancing_mode.lock().as_str() == "round-robin"
+                    && manager.config().session_affinity_ttl_secs > 0;
+                if enabled {
+                    let ids: Vec<u64> = manager
+                        .entries
+                        .lock()
+                        .iter()
+                        .filter(|e| !e.disabled && !e.credentials.is_passthrough())
+                        .map(|e| e.id)
+                        .collect();
+                    tracing::debug!(credentials = ?ids, "定时刷新凭据剩余额度");
+                    for id in ids {
+                        if let Err(e) = manager.get_usage_limits_for(id).await {
+                            tracing::warn!(
+                                credential_id = id,
+                                "定时刷新剩余额度失败（沿用上次值）: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+                drop(manager);
+                tokio::time::sleep(INTERVAL).await;
+            }
+        });
     }
 
     /// 是否存在未禁用的、能服务指定协议的透传凭据
@@ -3345,6 +3473,57 @@ mod tests {
         // 已绑定会话的命中不推进游标：之后的新会话继续轮转
         assert_eq!(pick_rr(&manager, Some("sess-aaaa")), a);
         assert_eq!(pick_rr(&manager, Some("sess-cccc")), a);
+    }
+
+    #[test]
+    fn test_round_robin_new_sessions_weighted_by_remaining_quota() {
+        let manager = round_robin_manager(2, 1800);
+        {
+            let mut q = manager.remaining_quota.lock();
+            q.insert(1, 3000.0);
+            q.insert(2, 2000.0);
+        }
+        let picks: Vec<u64> = (0..5)
+            .map(|i| pick_rr(&manager, Some(&format!("sess-{i}"))))
+            .collect();
+        // 3:2 平滑加权：交错分配，不连续扎堆
+        assert_eq!(picks, vec![1, 2, 1, 2, 1]);
+        // 已绑定会话不受权重影响
+        assert_eq!(pick_rr(&manager, Some("sess-1")), 2);
+    }
+
+    #[test]
+    fn test_round_robin_weighted_unknown_quota_uses_average() {
+        let manager = round_robin_manager(2, 1800);
+        // 只知道凭据 1 的额度：凭据 2 取已知平均值 → 等权交替
+        manager.remaining_quota.lock().insert(1, 5000.0);
+        let picks: Vec<u64> = (0..4)
+            .map(|i| pick_rr(&manager, Some(&format!("sess-{i}"))))
+            .collect();
+        assert_eq!(picks, vec![1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn test_round_robin_weighted_skips_disabled() {
+        let manager = round_robin_manager(3, 1800);
+        {
+            let mut q = manager.remaining_quota.lock();
+            q.insert(1, 9000.0);
+            q.insert(2, 1000.0);
+            q.insert(3, 1000.0);
+        }
+        manager
+            .entries
+            .lock()
+            .iter_mut()
+            .find(|e| e.id == 1)
+            .unwrap()
+            .disabled = true;
+        let picks: Vec<u64> = (0..4)
+            .map(|i| pick_rr(&manager, Some(&format!("sess-{i}"))))
+            .collect();
+        assert!(!picks.contains(&1), "禁用凭据不应被选中: {picks:?}");
+        assert_eq!(picks, vec![2, 3, 2, 3]);
     }
 
     #[test]

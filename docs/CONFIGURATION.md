@@ -295,7 +295,7 @@ Select-String -Path "$env:LOCALAPPDATA\Programs\Kiro\resources\app\extensions\ki
 负载均衡模式（`loadBalancingMode`，可在 config 配置或 Admin UI 运行时切换）：
 - `priority`（默认）：主备式，始终使用优先级最高（priority 最小）的凭据，仅当其被禁用、额度用尽或撞上 RPM 上限时才故障转移到下一个。**同级凭据是主备关系，不会分摊负载。**
 - `balanced`：least-used，每次请求选累计成功次数（`success_count`）最少的凭据。注意成功计数会持久化到 `kiro_stats.json` 并跨重启加载，因此切换初期会偏向历史计数低的凭据。
-- `round-robin`：真·轮询，在可用凭据间按 `(priority, id)` 顺序严格依次轮转，**完全不看使用次数**，低流量下也能均匀分摊。默认开启会话保持（`sessionAffinityTtlSecs`，30 分钟空闲过期）：轮转粒度是「新会话」而非「单个请求」，同一会话的多轮请求留在同一凭据上以命中上游前缀缓存；不同会话仍在凭据间轮转分摊。
+- `round-robin`：真·轮询，在可用凭据间按 `(priority, id)` 顺序严格依次轮转，**完全不看使用次数**，低流量下也能均匀分摊。默认开启会话保持（`sessionAffinityTtlSecs`，30 分钟空闲过期）：轮转粒度是「新会话」而非「单个请求」，同一会话的多轮请求留在同一凭据上以命中上游前缀缓存；新会话按各凭据剩余额度平滑加权轮转（剩余多的分到更多新会话，各凭据大致同时用完；交错分配，并发子 agent 不扎堆）。剩余额度来自上游 getUsageLimits：Admin 查余额时更新，并在该模式下每 10 分钟后台刷新；未查到额度时等权轮转。无会话标识的请求仍逐请求等权轮转。
 
 > 三种模式的候选集都会先过滤掉禁用 / 不支持 Opus 订阅 / 已达 RPM 上限的凭据。
 
