@@ -160,7 +160,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const [rpmSonnet, setRpmSonnet] = useState('')
   const [rpmHaiku, setRpmHaiku] = useState('')
   const [rpmMaxWaitMs, setRpmMaxWaitMs] = useState('0')
-  const [sessionAffinityTtl, setSessionAffinityTtl] = useState('1800')
+  const [sessionAffinityTtl, setSessionAffinityTtl] = useState('0')
   const [kiroVersion, setKiroVersion] = useState('')
   const [machineId, setMachineId] = useState('')
   const [systemVersion, setSystemVersion] = useState('')
@@ -205,7 +205,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
     setRpmSonnet(config.credentialRpmSonnet == null ? '' : String(config.credentialRpmSonnet))
     setRpmHaiku(config.credentialRpmHaiku == null ? '' : String(config.credentialRpmHaiku))
     setRpmMaxWaitMs(String(config.credentialRpmMaxWaitMs ?? 0))
-    setSessionAffinityTtl(String(config.sessionAffinityTtlSecs ?? 1800))
+    setSessionAffinityTtl(String(config.sessionAffinityTtlSecs ?? 0))
     setKiroVersion(config.kiroVersion)
     setMachineId(config.machineId ?? '')
     setSystemVersion(config.systemVersion)
@@ -748,7 +748,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                 </div>
                 <p className="text-xs text-muted-foreground">
                   仅轮询（round-robin）模式生效：同一会话在空闲该秒数内固定使用同一凭据，避免交替路由破坏上游前缀缓存；
-                  绑定凭据不可用时自动改绑。默认 1800（30 分钟），0 表示关闭（逐请求轮转）
+                  绑定凭据不可用时自动改绑。默认 0（关闭，逐请求轮转）：同一账号的凭据之间共享缓存，无需开启；凭据分属不同账号时建议设为 360（上游缓存空闲约 5 分钟失效，绑定更久没有收益）
                 </p>
               </section>
 

@@ -423,9 +423,13 @@ fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
 
-/// round-robin 会话保持默认空闲过期时间：30 分钟
+/// round-robin 会话保持默认关闭
+///
+/// 实测同一 profileArn 下的凭据之间共享上游前缀缓存，此时逐请求轮转不伤缓存，
+/// 会话保持没有收益；凭据分属不同账号（profile）时可手动开启，建议 360：
+/// 上游缓存空闲约 5 分钟失效（命中会续期），绑定再久也没有缓存收益，反而削弱按剩余额度分配。
 fn default_session_affinity_ttl_secs() -> u64 {
-    1800
+    0
 }
 
 fn default_extract_thinking() -> bool {
@@ -692,6 +696,16 @@ mod tests {
         assert!(!cfg.chunked_write_policy.enabled);
         assert_eq!(cfg.chunked_write_policy.trigger_lines, 150);
         assert_eq!(cfg.chunked_write_policy.chunk_lines, 50);
+    }
+
+    /// sessionAffinityTtlSecs 缺省时关闭（0），显式配置时按配置值生效
+    #[test]
+    fn test_session_affinity_ttl_default_off() {
+        assert_eq!(Config::default().session_affinity_ttl_secs, 0);
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.session_affinity_ttl_secs, 0);
+        let cfg: Config = serde_json::from_str(r#"{"sessionAffinityTtlSecs": 1800}"#).unwrap();
+        assert_eq!(cfg.session_affinity_ttl_secs, 1800);
     }
 
     /// 推荐写法应逐字段生效

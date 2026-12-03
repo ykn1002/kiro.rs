@@ -3580,6 +3580,8 @@ mod tests {
     async fn test_acquire_context_for_session_sticks_in_round_robin() {
         let mut config = Config::default();
         config.load_balancing_mode = "round-robin".to_string();
+        // 会话保持默认关闭，这里显式开启
+        config.session_affinity_ttl_secs = 1800;
         let mut c1 = KiroCredentials::default();
         c1.access_token = Some("t1".to_string());
         c1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
