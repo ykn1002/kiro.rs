@@ -43,7 +43,8 @@ pub(crate) use converter::{
     supports_adaptive_thinking,
 };
 pub use converter::{
-    init_model_mapping, init_model_registry, set_chunked_write_policy, set_model_registry,
+    apply_model_catalog, correct_with_model_catalog, init_model_mapping, init_model_registry,
+    reapply_model_catalog, set_chunked_write_policy, set_model_registry,
 };
 pub(crate) use middleware::AppState;
 pub use middleware::SharedApiKey;

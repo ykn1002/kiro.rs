@@ -620,6 +620,11 @@ pub struct StreamContext {
     credential_id: i64,
     /// 本次请求上游计费的 credits 消耗（来自 meteringEvent，累加）。
     credits_used: f64,
+    /// 结构化字段路径的目标 kiroId：Some 时思考来自 reasoningContentEvent
+    /// （正文不再含 `<thinking>` 标签），签名用此 kiroId 封装后发给客户端
+    native_kiro_id: Option<String>,
+    /// 结构化字段路径下当前打开的 thinking 块索引（等待签名）
+    native_thinking_open: Option<i32>,
 }
 
 impl StreamContext {
@@ -659,12 +664,115 @@ impl StreamContext {
             usage_reported: false,
             credential_id: -1,
             credits_used: 0.0,
+            native_kiro_id: None,
+            native_thinking_open: None,
         }
     }
 
     /// 设置本次流使用的上游凭据 id（供监控按凭据统计）
     pub fn set_credential_id(&mut self, id: u64) {
         self.credential_id = id as i64;
+    }
+
+    /// 启用结构化字段路径：思考来自 reasoningContentEvent，签名按 `kiro_id` 封装
+    pub fn set_native_reasoning(&mut self, kiro_id: Option<String>) {
+        self.native_kiro_id = kiro_id;
+    }
+
+    /// 处理上游思考事件：文本增量 → thinking_delta，签名 → signature_delta 并关闭块
+    fn process_reasoning(
+        &mut self,
+        reasoning: &crate::kiro::model::events::ReasoningContentEvent,
+    ) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+        let Some(kiro_id) = self.native_kiro_id.clone() else {
+            // 未走结构化字段却收到思考事件（理论上不会发生）：忽略，避免产生无签名块
+            tracing::debug!("非结构化字段路径收到 reasoningContentEvent，忽略");
+            return events;
+        };
+        if reasoning.redacted_content.is_some() {
+            tracing::warn!("收到 redactedContent 思考内容，暂不支持转发，已忽略");
+        }
+        let text = reasoning.text.as_deref().filter(|t| !t.is_empty());
+        let signature = reasoning.signature.as_deref().filter(|s| !s.is_empty());
+        if text.is_none() && signature.is_none() {
+            return events;
+        }
+
+        let index = match self.native_thinking_open {
+            Some(idx) => idx,
+            None => {
+                let idx = self.state_manager.next_block_index();
+                self.native_thinking_open = Some(idx);
+                self.thinking_block_index = Some(idx);
+                tracing::debug!(index = idx, "打开上游思考块");
+                events.extend(self.state_manager.handle_content_block_start(
+                    idx,
+                    "thinking",
+                    json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {"type": "thinking", "thinking": ""}
+                    }),
+                ));
+                idx
+            }
+        };
+
+        if let Some(text) = text {
+            self.output_tokens += estimate_tokens(text);
+            if let Some(e) = self.state_manager.handle_content_block_delta(
+                index,
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": text}
+                }),
+            ) {
+                events.push(e);
+            }
+        }
+
+        if let Some(signature) = signature {
+            tracing::debug!(
+                index,
+                signature_len = signature.len(),
+                "收到上游思考签名，关闭思考块"
+            );
+            let wrapped = super::converter::wrap_upstream_signature(&kiro_id, signature);
+            if let Some(e) = self.state_manager.handle_content_block_delta(
+                index,
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "signature_delta", "signature": wrapped}
+                }),
+            ) {
+                events.push(e);
+            }
+            if let Some(e) = self.state_manager.handle_content_block_stop(index) {
+                events.push(e);
+            }
+            self.native_thinking_open = None;
+        }
+        events
+    }
+
+    /// 关闭尚未收到签名的上游思考块（正文 / 工具调用开始或流结束时）
+    ///
+    /// 不补签名：没有上游签名的块下一轮不会回放，补本地签名反而会被误当成可回放。
+    fn close_native_thinking(&mut self) -> Vec<SseEvent> {
+        let Some(index) = self.native_thinking_open.take() else {
+            return Vec::new();
+        };
+        tracing::warn!(
+            index,
+            "上游思考块未收到签名即结束，直接关闭（下一轮不回放）"
+        );
+        self.state_manager
+            .handle_content_block_stop(index)
+            .into_iter()
+            .collect()
     }
 
     /// 是否处于「延迟放行 message_start 且尚未放行」的等待状态（仅 `/cc`）
@@ -1012,7 +1120,12 @@ impl StreamContext {
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
         match event {
             Event::AssistantResponse(resp) => self.process_assistant_response(&resp.content),
-            Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
+            Event::ReasoningContent(reasoning) => self.process_reasoning(reasoning),
+            Event::ToolUse(tool_use) => {
+                let mut events = self.close_native_thinking();
+                events.extend(self.process_tool_use(tool_use));
+                events
+            }
             Event::ContextUsage(context_usage) => {
                 // 从上下文使用百分比计算实际的 input_tokens
                 let window_size = get_context_window_size(&self.model);
@@ -1123,6 +1236,13 @@ impl StreamContext {
 
         // 估算 tokens
         self.output_tokens += estimate_tokens(content);
+
+        // 结构化字段路径：思考走独立事件，正文不含 <thinking> 标签，直接作为文本输出
+        if self.native_kiro_id.is_some() {
+            let mut events = self.close_native_thinking();
+            events.extend(self.create_text_delta_events(content));
+            return events;
+        }
 
         // 如果启用了thinking，需要处理thinking块
         if self.thinking_enabled {
@@ -1609,7 +1729,7 @@ impl StreamContext {
 
     /// 生成最终事件序列
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
+        let mut events = self.close_native_thinking();
 
         // Flush thinking_buffer 中的剩余内容
         if self.thinking_enabled && !self.thinking_buffer.is_empty() {
@@ -3194,5 +3314,127 @@ mod tests {
             .is_empty(),
             "流失败后应忽略后续事件"
         );
+    }
+
+    fn reasoning_event(text: Option<&str>, sig: Option<&str>) -> Event {
+        Event::ReasoningContent(crate::kiro::model::events::ReasoningContentEvent {
+            text: text.map(str::to_string),
+            signature: sig.map(str::to_string),
+            redacted_content: None,
+        })
+    }
+
+    #[test]
+    fn test_native_reasoning_stream() {
+        let mut ctx =
+            StreamContext::new_with_thinking("claude-opus-5-5", 1, true, HashMap::new(), false);
+        ctx.set_native_reasoning(Some("claude-opus-5.5".to_string()));
+        let mut all = ctx.take_events_for_kiro(&reasoning_event(Some("Let me "), None));
+        all.extend(ctx.take_events_for_kiro(&reasoning_event(Some("think"), None)));
+        all.extend(ctx.take_events_for_kiro(&reasoning_event(None, Some("EsYBsig"))));
+        // 正文里出现 <thinking> 也按纯文本输出（结构化路径不再解析标签）
+        all.extend(ctx.take_events_for_kiro(&Event::AssistantResponse(
+            serde_json::from_str(r#"{"content":"Answer <thinking>x</thinking>"}"#).unwrap(),
+        )));
+        all.extend(ctx.finalize_stream());
+
+        let kinds: Vec<String> = all
+            .iter()
+            .map(|e| {
+                let d = &e.data;
+                match e.event.as_str() {
+                    "content_block_start" => {
+                        format!(
+                            "start:{}:{}",
+                            d["index"],
+                            d["content_block"]["type"].as_str().unwrap()
+                        )
+                    }
+                    "content_block_delta" => {
+                        format!(
+                            "delta:{}:{}",
+                            d["index"],
+                            d["delta"]["type"].as_str().unwrap()
+                        )
+                    }
+                    "content_block_stop" => format!("stop:{}", d["index"]),
+                    other => other.to_string(),
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "message_start",
+                "start:0:thinking",
+                "delta:0:thinking_delta",
+                "delta:0:thinking_delta",
+                "delta:0:signature_delta",
+                "stop:0",
+                "start:1:text",
+                "delta:1:text_delta",
+                "stop:1",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let sig = all
+            .iter()
+            .find(|e| e.data["delta"]["type"] == "signature_delta")
+            .unwrap();
+        assert_eq!(
+            sig.data["delta"]["signature"],
+            "kiro:v1:claude-opus-5.5:EsYBsig"
+        );
+        let text = all
+            .iter()
+            .find(|e| e.data["delta"]["type"] == "text_delta")
+            .unwrap();
+        assert_eq!(text.data["delta"]["text"], "Answer <thinking>x</thinking>");
+    }
+
+    /// 签名未到就开始工具调用：思考块先关闭（不补本地签名），工具块 index 递增
+    #[test]
+    fn test_native_reasoning_closed_before_tool_use() {
+        let mut ctx =
+            StreamContext::new_with_thinking("claude-opus-5-5", 1, true, HashMap::new(), false);
+        ctx.set_native_reasoning(Some("claude-opus-5.5".to_string()));
+        let mut all = ctx.take_events_for_kiro(&reasoning_event(Some("plan"), None));
+        all.extend(ctx.take_events_for_kiro(&Event::ToolUse(
+            crate::kiro::model::events::ToolUseEvent {
+                name: "Read".to_string(),
+                tool_use_id: "t1".to_string(),
+                input: "{}".to_string(),
+                stop: true,
+            },
+        )));
+        all.extend(ctx.finalize_stream());
+        assert!(
+            !all.iter()
+                .any(|e| e.data["delta"]["type"] == "signature_delta")
+        );
+        let starts: Vec<(i64, String)> = all
+            .iter()
+            .filter(|e| e.event == "content_block_start")
+            .map(|e| {
+                (
+                    e.data["index"].as_i64().unwrap(),
+                    e.data["content_block"]["type"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(starts, vec![(0, "thinking".into()), (1, "tool_use".into())]);
+        let stop0 = all
+            .iter()
+            .position(|e| e.event == "content_block_stop" && e.data["index"] == 0)
+            .unwrap();
+        let start1 = all
+            .iter()
+            .position(|e| e.event == "content_block_start" && e.data["index"] == 1)
+            .unwrap();
+        assert!(stop0 < start1);
     }
 }

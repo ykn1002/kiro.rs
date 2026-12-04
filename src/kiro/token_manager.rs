@@ -20,6 +20,7 @@ use std::time::{Duration as StdDuration, Instant};
 use crate::http_client::{ProxyConfig, build_client};
 use crate::kiro::machine_id;
 use crate::kiro::model::credentials::{Capability, KiroCredentials};
+use crate::kiro::model::model_catalog::{CatalogModel, ListAvailableModelsResponse};
 use crate::kiro::model::token_refresh::{
     IdcRefreshRequest, IdcRefreshResponse, RefreshRequest, RefreshResponse,
 };
@@ -425,6 +426,76 @@ pub(crate) async fn get_usage_limits(
 
     let data: UsageLimitsResponse = response.json().await?;
     Ok(data)
+}
+
+/// 模型目录最多翻页次数（防止上游游标异常导致死循环）
+const MODEL_CATALOG_MAX_PAGES: usize = 10;
+
+/// 拉取上游模型目录（Kiro 管理接口 `List-Available-Models`）
+///
+/// 地址为 `https://management.<region>.kiro.dev/List-Available-Models`，region 取凭据的
+/// api_region。该接口与 Kiro IDE / kiro-cli 列模型用的是同一个；`q.<region>.amazonaws.com`
+/// 上的同名接口对 IdC 订阅返回 403，不能用。
+pub(crate) async fn list_available_models(
+    credentials: &KiroCredentials,
+    config: &Config,
+    token: &str,
+    proxy: Option<&ProxyConfig>,
+) -> anyhow::Result<Vec<CatalogModel>> {
+    let region = credentials.effective_api_region(config);
+    let base = format!(
+        "https://management.{}.kiro.dev/List-Available-Models",
+        region
+    );
+    let client = build_client(proxy, 60, config.tls_backend)?;
+
+    let mut models = Vec::new();
+    let mut next: Option<String> = None;
+    for page in 0..MODEL_CATALOG_MAX_PAGES {
+        let mut url = format!("{}?origin=AI_EDITOR", base);
+        if let Some(profile_arn) = &credentials.profile_arn {
+            url.push_str(&format!("&profileArn={}", urlencoding::encode(profile_arn)));
+        }
+        if let Some(cursor) = &next {
+            url.push_str(&format!("&nextToken={}", urlencoding::encode(cursor)));
+        }
+        tracing::debug!(region, page, "拉取上游模型目录");
+
+        let mut request = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Connection", "close");
+        if credentials.is_api_key_credential() {
+            request = request.header("TokenType", "API_KEY");
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            bail!("获取模型目录失败: {} {}", status, body_text);
+        }
+        let data: ListAvailableModelsResponse = response.json().await?;
+        tracing::debug!(
+            region,
+            page,
+            count = data.models.len(),
+            has_next = data.next_token.is_some(),
+            "模型目录分页返回"
+        );
+        models.extend(data.models);
+        match data.next_token.filter(|t| !t.is_empty()) {
+            Some(cursor) => next = Some(cursor),
+            None => return Ok(models),
+        }
+    }
+    tracing::warn!(
+        pages = MODEL_CATALOG_MAX_PAGES,
+        count = models.len(),
+        "模型目录翻页达到上限，使用已拉到的部分"
+    );
+    Ok(models)
 }
 
 /// ListAvailableProfiles 接口返回的单个 Profile
@@ -2420,7 +2491,10 @@ impl MultiTokenManager {
     }
 
     /// 获取指定凭据的使用额度（Admin API）
-    pub async fn get_usage_limits_for(&self, id: u64) -> anyhow::Result<UsageLimitsResponse> {
+    /// 取指定凭据的有效 token（快过期时先刷新并持久化），返回 (token, 最新凭据)
+    ///
+    /// API Key 凭据直接返回 kiroApiKey。供额度查询、模型目录等管理类调用复用。
+    async fn valid_token_for(&self, id: u64) -> anyhow::Result<(String, KiroCredentials)> {
         let credentials = {
             let entries = self.entries.lock();
             entries
@@ -2491,6 +2565,12 @@ impl MultiTokenManager {
                 .map(|e| e.credentials.clone())
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?
         };
+
+        Ok((token, credentials))
+    }
+
+    pub async fn get_usage_limits_for(&self, id: u64) -> anyhow::Result<UsageLimitsResponse> {
+        let (token, credentials) = self.valid_token_for(id).await?;
 
         let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
         let usage_limits = get_usage_limits(
@@ -2599,6 +2679,84 @@ impl MultiTokenManager {
             "round-robin 新会话按剩余额度加权轮转"
         );
         ordered[best_idx]
+    }
+
+    /// 用指定凭据拉取上游模型目录（token 快过期时先刷新）
+    pub async fn list_models_for(&self, id: u64) -> anyhow::Result<Vec<CatalogModel>> {
+        let (token, credentials) = self.valid_token_for(id).await?;
+        let effective_proxy = credentials.effective_proxy(self.proxy.as_ref());
+        list_available_models(
+            &credentials,
+            &self.config(),
+            &token,
+            effective_proxy.as_ref(),
+        )
+        .await
+    }
+
+    /// 启动后台任务：拉取上游模型目录，校正模型表的 maxTokens / contextWindow
+    ///
+    /// 启动 5 秒后首次拉取，之后每 6 小时一次。依次尝试可用的 Kiro 凭据，
+    /// 第一个成功的为准（同账号凭据目录相同）；全部失败只记日志，沿用当前模型表。
+    /// 校正只改内存中的模型表，不回写 config.json。
+    pub fn spawn_model_catalog_refresher(self: &Arc<Self>) {
+        const FIRST_DELAY: StdDuration = StdDuration::from_secs(5);
+        const INTERVAL: StdDuration = StdDuration::from_secs(6 * 3600);
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_DELAY).await;
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    tracing::debug!("MultiTokenManager 已释放，停止模型目录刷新任务");
+                    return;
+                };
+                manager.refresh_model_catalog_once().await;
+                drop(manager);
+                tokio::time::sleep(INTERVAL).await;
+            }
+        });
+    }
+
+    /// 拉取一次模型目录并应用到全局模型表
+    async fn refresh_model_catalog_once(&self) {
+        let ids: Vec<u64> = self
+            .entries
+            .lock()
+            .iter()
+            .filter(|e| !e.disabled && !e.credentials.is_passthrough())
+            .map(|e| e.id)
+            .collect();
+        if ids.is_empty() {
+            tracing::debug!("没有可用的 Kiro 凭据，跳过模型目录校正");
+            return;
+        }
+        for id in ids {
+            match self.list_models_for(id).await {
+                Ok(catalog) => {
+                    tracing::info!(
+                        credential_id = id,
+                        count = catalog.len(),
+                        "已拉取上游模型目录"
+                    );
+                    crate::anthropic::apply_model_catalog(&catalog);
+                    if let Err(e) = self.persist_model_catalog_corrections() {
+                        tracing::warn!(
+                            "模型目录校正写回 config.json 失败（内存中已生效）: {:#}",
+                            e
+                        );
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        credential_id = id,
+                        "拉取上游模型目录失败，尝试下一个凭据: {}",
+                        e
+                    );
+                }
+            }
+        }
+        tracing::warn!("所有凭据均未能拉取模型目录，沿用当前模型表的 maxTokens / contextWindow");
     }
 
     /// 启动后台任务：定时刷新各 Kiro 凭据的剩余额度（供 round-robin 新会话加权）
@@ -3032,6 +3190,46 @@ impl MultiTokenManager {
     /// 获取负载均衡模式（Admin API）
     pub fn get_load_balancing_mode(&self) -> String {
         self.load_balancing_mode.lock().clone()
+    }
+
+    /// 把上游模型目录的校正（maxTokens / contextWindow）写回 config.json 并同步内存配置
+    ///
+    /// 以磁盘上的最新配置为基底，只改 `models`，其余字段原样保留。
+    /// config.json 未显式配置 `models`（使用内置默认表）时不写回，避免把默认表固化进配置文件。
+    fn persist_model_catalog_corrections(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let current = self.config();
+        let Some(config_path) = current.config_path().map(|p| p.to_path_buf()) else {
+            tracing::warn!("配置文件路径未知，模型目录校正仅在当前进程生效");
+            return Ok(());
+        };
+
+        let mut disk = Config::load(&config_path)
+            .with_context(|| format!("重新加载配置失败: {}", config_path.display()))?;
+        let Some(models) = disk.models.as_mut() else {
+            tracing::info!("config.json 未显式配置 models（使用内置默认表），不写回模型目录校正");
+            return Ok(());
+        };
+        let changed = crate::anthropic::correct_with_model_catalog(models);
+        if changed == 0 {
+            tracing::debug!("config.json 中的模型上限已与上游目录一致，无需写回");
+            return Ok(());
+        }
+        let corrected = models.clone();
+        disk.save()
+            .with_context(|| format!("写回模型目录校正失败: {}", config_path.display()))?;
+        tracing::info!(
+            path = %config_path.display(),
+            corrected = changed,
+            "已将模型目录校正写回 config.json"
+        );
+
+        // 同步内存配置（Admin 配置页读取的是这里的 models）
+        let mut updated = (*current).clone();
+        updated.models = Some(corrected);
+        self.replace_config(updated);
+        Ok(())
     }
 
     fn persist_load_balancing_mode(&self, mode: &str) -> anyhow::Result<()> {

@@ -803,6 +803,7 @@ fn infer_thinking_from_responses(
     let thinking = Some(Thinking {
         thinking_type: thinking_type.to_string(),
         budget_tokens: 20000,
+        display: None,
     });
 
     let output_config = if adaptive {

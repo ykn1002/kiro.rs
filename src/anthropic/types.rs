@@ -75,6 +75,9 @@ pub struct Thinking {
         deserialize_with = "deserialize_budget_tokens"
     )]
     pub budget_tokens: i32,
+    /// 思考内容展示方式（`summarized` / `omitted`），仅结构化字段路径使用
+    #[serde(default)]
+    pub display: Option<String>,
 }
 
 impl Thinking {
@@ -244,6 +247,9 @@ pub struct ContentBlock {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// thinking 块签名（客户端回传的上一轮签名）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

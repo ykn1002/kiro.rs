@@ -51,6 +51,9 @@ impl PassthroughProtocol {
 pub struct UpstreamRequest<'a> {
     /// 翻译后的 Kiro 请求体（Kiro 凭据使用）
     pub kiro_body: &'a str,
+    /// 兜底请求体：`kiro_body` 带结构化字段（additionalModelRequestFields）时提供，
+    /// 上游因该字段或回放的思考签名返回 400 时改用它重试一次
+    pub fallback_body: Option<&'a str>,
     /// 原始入站字节（透传凭据使用）
     pub raw_body: &'a bytes::Bytes,
     /// 凭据选择能力（决定哪些凭据可参与本次请求）
@@ -78,6 +81,13 @@ pub struct UpstreamResponse {
     pub credential_id: u64,
     /// 是否为透传凭据（true 时响应为标准协议 SSE，需原样转发，不做 Kiro 解码）
     pub passthrough: bool,
+    /// 是否改用了兜底请求体（结构化字段被上游拒绝），此时思考以 `<thinking>` 文本返回
+    pub used_fallback: bool,
+}
+
+/// 上游 400 是否由结构化字段或回放的思考签名引起（可改用兜底请求体重试）
+fn is_native_fields_rejection(body: &str) -> bool {
+    body.contains("additionalModelRequestFields") || body.contains("THINKING_SIGNATURE_INVALID")
 }
 
 /// 上游 API 返回的 HTTP 错误，携带原始状态码以便上层按需透传给客户端。
@@ -508,7 +518,8 @@ impl KiroProvider {
         is_stream: bool,
     ) -> anyhow::Result<UpstreamResponse> {
         let UpstreamRequest {
-            kiro_body,
+            kiro_body: primary_body,
+            fallback_body,
             raw_body,
             capability: cap,
             passthrough_only,
@@ -524,6 +535,9 @@ impl KiroProvider {
         let api_type = if is_stream { "流式" } else { "非流式" };
         // 上游拒绝图片后，去掉图片的请求体（只重试一次）
         let mut image_body_override: Option<String> = None;
+        // 结构化字段被上游拒绝后改用兜底请求体（只切换一次）
+        let mut kiro_body = primary_body;
+        let mut used_fallback = false;
 
         // 优先使用 handler 传入的 model，避免重复解析 JSON
         let model = model_hint
@@ -657,6 +671,7 @@ impl KiroProvider {
                     response,
                     credential_id: ctx.id,
                     passthrough: is_passthrough,
+                    used_fallback,
                 });
             }
 
@@ -754,6 +769,26 @@ impl KiroProvider {
                         tracing::warn!(upstream = %body, "上游报图片错误，但请求体中未找到可去掉的图片");
                     }
                 }
+            }
+
+            // 400 + 结构化字段 / 思考签名错误：schema 变化或签名失效。
+            // 改用拼文本的兜底请求体重试一次，保证请求可用（思考深度退回文本控制）。
+            if status.as_u16() == 400
+                && !is_passthrough
+                && !used_fallback
+                && let Some(fallback) = fallback_body.filter(|_| is_native_fields_rejection(&body))
+            {
+                tracing::warn!(
+                    upstream = %body,
+                    had_image_override = image_body_override.is_some(),
+                    "上游拒绝结构化请求字段或思考签名，改用拼文本方式重试一次"
+                );
+                kiro_body = fallback;
+                used_fallback = true;
+                if image_body_override.is_some() {
+                    image_body_override = strip_images_from_kiro_body(kiro_body).map(|(b, _)| b);
+                }
+                continue;
             }
 
             // 400 Bad Request - 请求问题，重试/切换凭据无意义
@@ -978,6 +1013,23 @@ mod tests {
                 .unwrap()
                 .starts_with("[2 张图片已省略")
         );
+    }
+
+    #[test]
+    fn test_is_native_fields_rejection() {
+        // 2026-12 实测上游原文
+        assert!(is_native_fields_rejection(
+            r#"{"message":"additionalModelRequestFields is not supported for this model","reason":"REQUEST_BODY_INVALID"}"#
+        ));
+        assert!(is_native_fields_rejection(
+            r#"{"message":"Invalid additionalModelRequestFields: does not have a value in the enumeration [\"adaptive\"]","reason":"REQUEST_BODY_INVALID"}"#
+        ));
+        assert!(is_native_fields_rejection(
+            r#"{"message":"messages.1.content.0: Invalid `signature` in `thinking` block","reason":"THINKING_SIGNATURE_INVALID"}"#
+        ));
+        assert!(!is_native_fields_rejection(
+            r#"{"message":"Improperly formed request.","reason":null}"#
+        ));
     }
 
     #[test]

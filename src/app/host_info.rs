@@ -128,7 +128,10 @@ pub fn streaming_sdk_version() -> Option<String> {
         if let Some(v) = extract_bundled_version(&content, MARKER) {
             return Some(v);
         }
-        tracing::warn!("extension.js 中未找到 streaming SDK 版本 ({})", bundle.display());
+        tracing::warn!(
+            "extension.js 中未找到 streaming SDK 版本 ({})",
+            bundle.display()
+        );
     }
     None
 }
@@ -148,7 +151,8 @@ fn extract_bundled_version(content: &str, marker: &str) -> Option<String> {
 fn is_version_like(s: &str) -> bool {
     !s.is_empty()
         && s.split('.').count() >= 2
-        && s.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// 探测本机 `systemVersion`（`平台#内核版本`）。失败返回 `None`。
@@ -292,7 +296,10 @@ mod tests {
     #[test]
     fn extracts_version_after_marker() {
         let js = r#"var a=R((x,y)=>{y.exports={name:"@aws/codewhisperer-streaming-client",description:"@aws/codewhisperer-streaming-client",version:"1.0.39",main:"./dist"}})"#;
-        assert_eq!(extract_bundled_version(js, MARKER).as_deref(), Some("1.0.39"));
+        assert_eq!(
+            extract_bundled_version(js, MARKER).as_deref(),
+            Some("1.0.39")
+        );
     }
 
     #[test]

@@ -20,7 +20,6 @@ use crate::anthropic::{
     AppState, conversion_error_parts, convert_request, get_context_window_size,
 };
 use crate::kiro::model::events::Event;
-use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::parser::error::ParseError;
 use crate::token;
@@ -89,9 +88,7 @@ pub async fn chat_completions(
         }
     };
 
-    let kiro_request = KiroRequest::from_conversation_state(conversion_result.conversation_state);
-
-    let request_body = match serde_json::to_string(&kiro_request) {
+    let bodies = match conversion_result.into_bodies() {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -118,7 +115,11 @@ pub async fn chat_completions(
         .map(|t| t.is_enabled())
         .unwrap_or(false);
 
-    let tool_name_map = conversion_result.tool_name_map;
+    let native = bodies.native();
+    let fallback_body = bodies.fallback_body;
+    let request_body = bodies.body;
+    let tool_name_map = bodies.tool_name_map;
+    tracing::debug!(native, "OpenAI chat Kiro request body: {}", request_body);
     // 会话标识（round-robin 会话保持用），无则 None
     let session_key = crate::anthropic::request_session_key(&anthropic_payload);
     tracing::debug!(
@@ -134,6 +135,7 @@ pub async fn chat_completions(
         handle_stream_request(
             provider,
             &request_body,
+            fallback_body.as_deref(),
             &payload.model,
             input_tokens,
             thinking_enabled,
@@ -147,6 +149,7 @@ pub async fn chat_completions(
         handle_non_stream_request(
             provider,
             &request_body,
+            fallback_body.as_deref(),
             &payload.model,
             input_tokens,
             thinking_enabled,
@@ -178,6 +181,7 @@ pub(crate) fn override_thinking_from_model_name(
     payload.thinking = Some(crate::anthropic::types::Thinking {
         thinking_type: thinking_type.to_string(),
         budget_tokens: 20000,
+        display: None,
     });
 
     if adaptive {
@@ -237,6 +241,7 @@ fn handle_openai_decode_failure(
 async fn handle_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
+    fallback_body: Option<&str>,
     model: &str,
     input_tokens: i32,
     thinking_enabled: bool,
@@ -249,6 +254,7 @@ async fn handle_stream_request(
     let upstream = match provider
         .call_api_stream(crate::kiro::provider::UpstreamRequest {
             kiro_body: request_body,
+            fallback_body,
             raw_body: &bytes::Bytes::new(),
             capability: crate::kiro::model::credentials::Capability::KiroOnly,
             passthrough_only: false,
@@ -261,11 +267,13 @@ async fn handle_stream_request(
         Ok(r) => r,
         Err(e) => return map_provider_error(e, passthrough_retry_after),
     };
+    let native_reasoning = fallback_body.is_some() && !upstream.used_fallback;
     let response = upstream.response;
     let cred_id = upstream.credential_id;
 
     let mut ctx = OpenAiStreamContext::new(model, input_tokens, thinking_enabled, tool_name_map);
     ctx.set_credential_id(cred_id);
+    ctx.set_native_reasoning(native_reasoning);
     let stream = create_openai_sse_stream(response, ctx, include_usage);
 
     Response::builder()
@@ -402,6 +410,7 @@ fn create_openai_sse_stream(
 async fn handle_non_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
+    fallback_body: Option<&str>,
     model: &str,
     input_tokens: i32,
     thinking_enabled: bool,
@@ -412,6 +421,7 @@ async fn handle_non_stream_request(
     let upstream = match provider
         .call_api(crate::kiro::provider::UpstreamRequest {
             kiro_body: request_body,
+            fallback_body,
             raw_body: &bytes::Bytes::new(),
             capability: crate::kiro::model::credentials::Capability::KiroOnly,
             passthrough_only: false,
@@ -424,6 +434,7 @@ async fn handle_non_stream_request(
         Ok(r) => r,
         Err(e) => return map_provider_error(e, passthrough_retry_after),
     };
+    let native_reasoning = fallback_body.is_some() && !upstream.used_fallback;
     let response = upstream.response;
     let credential_id = upstream.credential_id;
 
@@ -445,6 +456,7 @@ async fn handle_non_stream_request(
     let _ = decoder.feed(&body_bytes);
 
     let mut text_content = String::new();
+    let mut native_reasoning_text = String::new();
     let mut tool_json_buffers: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
     let mut finish_reason = "stop".to_string();
@@ -456,6 +468,11 @@ async fn handle_non_stream_request(
             if let Ok(event) = Event::from_frame(frame) {
                 match event {
                     Event::AssistantResponse(resp) => text_content.push_str(&resp.content),
+                    Event::ReasoningContent(reasoning) if native_reasoning => {
+                        if let Some(text) = reasoning.text.as_deref() {
+                            native_reasoning_text.push_str(text);
+                        }
+                    }
                     Event::Metering(metering) => {
                         if metering.usage > 0.0 {
                             credits_used += metering.usage;
@@ -520,7 +537,10 @@ async fn handle_non_stream_request(
     let mut reasoning_content: Option<String> = None;
     let mut content_text = text_content.clone();
 
-    if thinking_enabled {
+    if native_reasoning {
+        // 结构化字段路径：思考来自 reasoningContentEvent，正文为纯文本
+        reasoning_content = Some(native_reasoning_text).filter(|t| !t.is_empty());
+    } else if thinking_enabled {
         let (thinking, remaining) =
             crate::anthropic::extract_thinking_from_complete_text(&text_content);
         reasoning_content = thinking;

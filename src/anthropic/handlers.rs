@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 
 use crate::kiro::model::events::Event;
-use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::parser::error::ParseError;
 use crate::token;
@@ -364,10 +363,13 @@ async fn handle_messages(
         }
     };
 
-    let kiro_request = KiroRequest::from_conversation_state(conversion_result.conversation_state);
-
-    let request_body = match serde_json::to_string(&kiro_request) {
-        Ok(body) => body,
+    let native_kiro_id = conversion_result
+        .native_fields
+        .is_some()
+        .then(|| super::converter::map_model(&payload.model))
+        .flatten();
+    let bodies = match conversion_result.into_bodies() {
+        Ok(b) => b,
         Err(e) => {
             tracing::error!("序列化请求失败: {}", e);
             return (
@@ -381,7 +383,13 @@ async fn handle_messages(
         }
     };
 
-    tracing::debug!("Kiro request body: {}", request_body);
+    tracing::debug!(
+        native = bodies.native(),
+        "Kiro request body: {}",
+        bodies.body
+    );
+    let request_body = bodies.body;
+    let fallback_body = bodies.fallback_body;
 
     let input_tokens = token::count_all_tokens(
         payload.model.clone(),
@@ -396,13 +404,18 @@ async fn handle_messages(
         .map(|t| t.is_enabled())
         .unwrap_or(false);
 
-    let tool_name_map = conversion_result.tool_name_map;
+    let tool_name_map = bodies.tool_name_map;
     let model = payload.model;
+    let native = NativeRequest {
+        fallback_body,
+        kiro_id: native_kiro_id,
+    };
 
     if payload.stream {
         handle_stream_request(
             provider,
             request_body,
+            native,
             raw_body,
             &model,
             input_tokens,
@@ -418,6 +431,7 @@ async fn handle_messages(
         handle_non_stream_request(
             provider,
             &request_body,
+            &native,
             &raw_body,
             &model,
             input_tokens,
@@ -427,6 +441,27 @@ async fn handle_messages(
             session_key.as_deref(),
         )
         .await
+    }
+}
+
+/// 结构化字段路径的附加信息
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NativeRequest {
+    /// 兜底请求体（拼文本方式），结构化字段被上游拒绝时使用
+    pub fallback_body: Option<String>,
+    /// 目标 kiroId（用于封装上游思考签名）；None 表示未使用结构化字段
+    pub kiro_id: Option<String>,
+}
+
+impl NativeRequest {
+    /// 本次成功响应实际生效的 kiroId：改用兜底请求体时思考退回 `<thinking>` 文本，返回 None
+    pub fn effective_kiro_id(&self, used_fallback: bool) -> Option<String> {
+        if used_fallback {
+            tracing::info!("本次响应来自兜底请求体，思考按 <thinking> 文本解析");
+            None
+        } else {
+            self.kiro_id.clone()
+        }
     }
 }
 
@@ -444,6 +479,10 @@ const MAX_STREAM_RESTARTS: usize = 2;
 struct StreamRestarter {
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: String,
+    /// 结构化字段路径信息（兜底请求体 + kiroId）
+    native: NativeRequest,
+    /// 最近一次建流是否用了兜底请求体
+    used_fallback: bool,
     /// 原始入站字节（透传凭据重放使用）
     raw_body: Bytes,
     model: String,
@@ -472,6 +511,7 @@ impl StreamRestarter {
         if self.current_credential_id >= 0 {
             ctx.set_credential_id(self.current_credential_id as u64);
         }
+        ctx.set_native_reasoning(self.native.effective_kiro_id(self.used_fallback));
         ctx
     }
 
@@ -488,6 +528,7 @@ impl StreamRestarter {
             .provider
             .call_api_stream(crate::kiro::provider::UpstreamRequest {
                 kiro_body: &self.request_body,
+                fallback_body: self.native.fallback_body.as_deref(),
                 raw_body: &self.raw_body,
                 capability: crate::kiro::model::credentials::Capability::Anthropic,
                 passthrough_only: false,
@@ -503,6 +544,7 @@ impl StreamRestarter {
             }
             Ok(r) => {
                 self.current_credential_id = r.credential_id as i64;
+                self.used_fallback = r.used_fallback;
                 crate::metrics::inc_stream_restarted();
                 Some(r.response)
             }
@@ -527,6 +569,7 @@ async fn handle_anthropic_passthrough_only(
 ) -> Response {
     let req = crate::kiro::provider::UpstreamRequest {
         kiro_body: "",
+        fallback_body: None,
         raw_body: &raw_body,
         capability: crate::kiro::model::credentials::Capability::Anthropic,
         passthrough_only: true,
@@ -557,6 +600,7 @@ async fn handle_anthropic_passthrough_only(
 async fn handle_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: String,
+    native: NativeRequest,
     raw_body: Bytes,
     model: &str,
     input_tokens: i32,
@@ -570,6 +614,8 @@ async fn handle_stream_request(
     let mut restarter = StreamRestarter {
         provider: provider.clone(),
         request_body,
+        native,
+        used_fallback: false,
         raw_body: raw_body.clone(),
         model: model.to_string(),
         input_tokens,
@@ -584,6 +630,7 @@ async fn handle_stream_request(
     let upstream = match provider
         .call_api_stream(crate::kiro::provider::UpstreamRequest {
             kiro_body: &restarter.request_body,
+            fallback_body: restarter.native.fallback_body.as_deref(),
             raw_body: &raw_body,
             capability: crate::kiro::model::credentials::Capability::Anthropic,
             passthrough_only: false,
@@ -614,6 +661,7 @@ async fn handle_stream_request(
     }
 
     restarter.current_credential_id = upstream.credential_id as i64;
+    restarter.used_fallback = upstream.used_fallback;
 
     let ctx = restarter.build_ctx();
 
@@ -936,6 +984,7 @@ fn create_sse_stream(
 async fn handle_non_stream_request(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
+    native: &NativeRequest,
     raw_body: &Bytes,
     model: &str,
     input_tokens: i32,
@@ -948,6 +997,7 @@ async fn handle_non_stream_request(
     let upstream = match provider
         .call_api(crate::kiro::provider::UpstreamRequest {
             kiro_body: request_body,
+            fallback_body: native.fallback_body.as_deref(),
             raw_body,
             capability: crate::kiro::model::credentials::Capability::Anthropic,
             passthrough_only: false,
@@ -977,6 +1027,7 @@ async fn handle_non_stream_request(
         );
     }
 
+    let native_kiro_id = native.effective_kiro_id(upstream.used_fallback);
     let response = upstream.response;
     let credential_id = upstream.credential_id;
 
@@ -1003,6 +1054,8 @@ async fn handle_non_stream_request(
     }
 
     let mut text_content = String::new();
+    // 结构化字段路径：上游思考（文本累积 + 签名，可能多段）
+    let mut reasoning_blocks: Vec<(String, Option<String>)> = Vec::new();
     let mut tool_uses: Vec<serde_json::Value> = Vec::new();
     let mut has_tool_use = false;
     let mut stop_reason = "end_turn".to_string();
@@ -1023,6 +1076,23 @@ async fn handle_non_stream_request(
                     match event {
                         Event::AssistantResponse(resp) => {
                             text_content.push_str(&resp.content);
+                        }
+                        Event::ReasoningContent(reasoning) => {
+                            if native_kiro_id.is_some() {
+                                // 上一段已收到签名则开新段
+                                if reasoning_blocks.last().is_none_or(|(_, sig)| sig.is_some()) {
+                                    reasoning_blocks.push((String::new(), None));
+                                }
+                                let last = reasoning_blocks.last_mut().unwrap();
+                                if let Some(text) = reasoning.text.as_deref() {
+                                    last.0.push_str(text);
+                                }
+                                if let Some(sig) =
+                                    reasoning.signature.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    last.1 = Some(sig.to_string());
+                                }
+                            }
                         }
                         Event::ToolUse(tool_use) => {
                             has_tool_use = true;
@@ -1187,7 +1257,35 @@ async fn handle_non_stream_request(
     // 构建响应内容
     let mut content: Vec<serde_json::Value> = Vec::new();
 
-    if thinking_enabled {
+    if let Some(kiro_id) = native_kiro_id.as_deref() {
+        // 结构化字段路径：思考来自 reasoningContentEvent，正文即为纯文本
+        for (thinking_text, signature) in &reasoning_blocks {
+            match signature {
+                Some(sig) => content.push(json!({
+                    "type": "thinking",
+                    "thinking": thinking_text,
+                    "signature": super::converter::wrap_upstream_signature(kiro_id, sig)
+                })),
+                // 无签名的思考段下一轮无法回放；仍返回内容，签名留空
+                None => {
+                    tracing::warn!("上游思考段缺少签名（非流式）");
+                    content.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking_text,
+                        "signature": ""
+                    }));
+                }
+            }
+        }
+        tracing::debug!(
+            reasoning_blocks = reasoning_blocks.len(),
+            text_len = text_content.len(),
+            "非流式响应组装（结构化字段路径）"
+        );
+        if !text_content.is_empty() {
+            content.push(json!({"type": "text", "text": text_content}));
+        }
+    } else if thinking_enabled {
         // 从完整文本中提取 thinking 块
         let (thinking, remaining_text) =
             super::stream::extract_thinking_from_complete_text(&text_content);
@@ -1309,6 +1407,7 @@ fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
     payload.thinking = Some(Thinking {
         thinking_type: thinking_type.to_string(),
         budget_tokens: 20000,
+        display: None,
     });
 
     if adaptive {

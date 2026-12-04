@@ -10,6 +10,7 @@ use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::kiro::model::model_catalog::{EffortField, NativeFieldsSpec};
 use crate::kiro::model::requests::conversation::{
     AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
     HistoryUserMessage, KiroImage, Message, UserInputMessage, UserInputMessageContext, UserMessage,
@@ -86,6 +87,277 @@ pub fn set_model_registry(models: Vec<ModelDef>) {
 /// 运行时热替换完整模型注册表设置
 pub fn set_model_registry_settings(settings: ModelRegistrySettings) {
     *registry().write() = Arc::new(settings);
+}
+
+/// 上游模型目录（kiroId → (输出上限, 输入上限)），最近一次成功拉取的结果
+///
+/// 单独保存是为了在 Admin 修改 models 热替换注册表后能重新应用校正，
+/// 否则手写的错误上限会覆盖掉已校正的值。
+static MODEL_CATALOG_LIMITS: OnceLock<RwLock<CatalogLimits>> = OnceLock::new();
+
+/// kiroId（小写）→ (maxOutputTokens, maxInputTokens)
+type CatalogLimits = HashMap<String, (Option<i32>, Option<i32>)>;
+
+fn catalog_limits() -> &'static RwLock<CatalogLimits> {
+    MODEL_CATALOG_LIMITS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 按上游目录校正一组模型定义，返回被改动的条目数
+///
+/// 只改 `max_tokens`（← maxOutputTokens）与 `context_window`（← maxInputTokens），
+/// 目录里没有的模型、或上游未给出上限的字段保持原值。按 kiroId 匹配，忽略大小写。
+fn correct_models(models: &mut [ModelDef], limits: &CatalogLimits) -> usize {
+    let mut changed = 0;
+    for def in models.iter_mut() {
+        let Some(&(max_output, max_input)) = limits.get(&def.kiro_id.to_lowercase()) else {
+            tracing::debug!(kiro_id = %def.kiro_id, "模型不在上游目录中，保持配置值");
+            continue;
+        };
+        let mut touched = false;
+        if let Some(out) = max_output.filter(|&v| v > 0 && v != def.max_tokens) {
+            tracing::info!(
+                kiro_id = %def.kiro_id,
+                from = def.max_tokens,
+                to = out,
+                "按上游目录校正 maxTokens"
+            );
+            def.max_tokens = out;
+            touched = true;
+        }
+        if let Some(input) = max_input.filter(|&v| v > 0 && v != def.context_window) {
+            tracing::info!(
+                kiro_id = %def.kiro_id,
+                from = def.context_window,
+                to = input,
+                "按上游目录校正 contextWindow"
+            );
+            def.context_window = input;
+            touched = true;
+        }
+        if touched {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 保存上游模型目录并校正当前模型表的 maxTokens / contextWindow
+///
+/// 由后台任务在拉取目录成功后调用。只改内存中的模型表，不回写 config.json。
+pub fn apply_model_catalog(catalog: &[crate::kiro::model::model_catalog::CatalogModel]) {
+    store_native_fields_specs(catalog);
+    let limits: CatalogLimits = catalog
+        .iter()
+        .filter_map(|m| {
+            let l = m.token_limits.as_ref()?;
+            Some((
+                m.model_id.to_lowercase(),
+                (l.max_output_tokens, l.max_input_tokens),
+            ))
+        })
+        .collect();
+    if limits.is_empty() {
+        tracing::warn!("上游模型目录不含任何 token 上限，跳过校正");
+        return;
+    }
+    *catalog_limits().write() = limits;
+    reapply_model_catalog();
+}
+
+/// 用已保存的上游目录校正一组模型定义（写回 config.json 前调用），返回被改动的条目数
+///
+/// 尚未成功拉取过目录时不做任何修改。
+pub fn correct_with_model_catalog(models: &mut [ModelDef]) -> usize {
+    let limits = catalog_limits().read().clone();
+    if limits.is_empty() {
+        tracing::debug!("尚未拉取到上游模型目录，跳过模型定义校正");
+        return 0;
+    }
+    correct_models(models, &limits)
+}
+
+/// 用已保存的上游目录重新校正当前模型表（Admin 热替换 models 后调用）
+pub fn reapply_model_catalog() {
+    let limits = catalog_limits().read().clone();
+    if limits.is_empty() {
+        return;
+    }
+    let current = settings();
+    let mut models = current.models.clone();
+    let changed = correct_models(&mut models, &limits);
+    if changed > 0 {
+        set_model_registry_settings(ModelRegistrySettings {
+            models,
+            aliases: current.aliases.clone(),
+        });
+    }
+    tracing::info!(
+        catalog_models = limits.len(),
+        corrected = changed,
+        "模型表已按上游目录校正"
+    );
+}
+
+/// 各模型可接受的结构化请求字段（kiroId 小写 → 规格），来自上游模型目录
+///
+/// 目录未拉取成功前为空，此时所有模型都走拼文本标签的旧方式。
+static NATIVE_FIELDS_SPECS: OnceLock<RwLock<HashMap<String, NativeFieldsSpec>>> = OnceLock::new();
+
+fn native_fields_specs() -> &'static RwLock<HashMap<String, NativeFieldsSpec>> {
+    NATIVE_FIELDS_SPECS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 从模型目录提取并保存各模型的结构化字段规格
+///
+/// 目录里一个声明了 schema 的模型都没有时不覆盖已保存的规格（避免一次异常响应把功能关掉）。
+fn store_native_fields_specs(catalog: &[crate::kiro::model::model_catalog::CatalogModel]) {
+    let specs: HashMap<String, NativeFieldsSpec> = catalog
+        .iter()
+        .filter_map(|m| {
+            let schema = m.additional_model_request_fields_schema.as_ref()?;
+            let spec = NativeFieldsSpec::from_schema(schema);
+            if spec.is_none() {
+                tracing::debug!(model_id = %m.model_id, "模型 schema 不含已知结构化字段，忽略");
+            }
+            Some((m.model_id.to_lowercase(), spec?))
+        })
+        .collect();
+    if specs.is_empty() {
+        tracing::warn!("上游模型目录未声明任何结构化请求字段，保留已有规格");
+        return;
+    }
+    for (id, spec) in &specs {
+        tracing::info!(
+            kiro_id = %id,
+            thinking_types = ?spec.thinking_types,
+            thinking_displays = ?spec.thinking_displays,
+            effort_field = ?spec.effort_field,
+            efforts = ?spec.efforts,
+            max_tokens_range = ?spec.max_tokens_range,
+            "模型支持结构化请求字段"
+        );
+    }
+    *native_fields_specs().write() = specs;
+}
+
+/// 查询模型的结构化字段规格（kiroId，忽略大小写）
+fn native_fields_spec_for(kiro_id: &str) -> Option<NativeFieldsSpec> {
+    native_fields_specs()
+        .read()
+        .get(&kiro_id.to_lowercase())
+        .cloned()
+}
+
+/// effort 档位从低到高的顺序（用于请求值不在模型 enum 内时就近降级）
+const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// 把请求的 effort 映射到模型声明的取值：在 enum 内原样使用；否则取不高于请求档位的
+/// 最高可用档（如 opus-4.6 无 xhigh → high）；请求档位低于全部可用档时取最低档
+fn pick_effort(requested: &str, allowed: &[String]) -> Option<String> {
+    let requested = requested.to_lowercase();
+    if allowed.iter().any(|a| a == &requested) {
+        return Some(requested);
+    }
+    let rank = |e: &str| EFFORT_ORDER.iter().position(|x| *x == e);
+    let req_rank = rank(&requested)?;
+    let mut ranked: Vec<(usize, &String)> = allowed
+        .iter()
+        .filter_map(|a| rank(a).map(|r| (r, a)))
+        .collect();
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked
+        .iter()
+        .rev()
+        .find(|(r, _)| *r <= req_rank)
+        .or_else(|| ranked.first())
+        .map(|(_, a)| (*a).clone())
+}
+
+/// 按模型 schema 构造 `additionalModelRequestFields`
+///
+/// 仅在请求启用了 thinking、且模型在目录中声明了结构化字段时返回 Some。
+/// 取值全部按 schema 修正（enum 外的值会被上游 400 拒绝）：
+/// - `thinking.type`：请求的类型在 enum 内则用，否则优先 `adaptive`（`enabled` + budget 没有对应字段）
+/// - `thinking.display`：请求值在 enum 内则用，未指定时用 `summarized`（客户端能看到思考过程，与旧行为一致）
+/// - effort：请求值（缺省 `high`，与 Anthropic 默认一致）按 [`pick_effort`] 映射
+/// - `max_tokens`：请求值夹到 schema 的 [minimum, maximum]
+fn build_native_fields(req: &MessagesRequest, kiro_id: &str) -> Option<serde_json::Value> {
+    let thinking = req.thinking.as_ref().filter(|t| t.is_enabled())?;
+    let spec = native_fields_spec_for(kiro_id)?;
+    let mut fields = serde_json::Map::new();
+
+    if !spec.thinking_types.is_empty() {
+        let has = |t: &str| spec.thinking_types.iter().any(|x| x == t);
+        let thinking_type = if has(&thinking.thinking_type) {
+            thinking.thinking_type.clone()
+        } else if has("adaptive") {
+            "adaptive".to_string()
+        } else {
+            tracing::warn!(
+                kiro_id = %kiro_id,
+                requested = %thinking.thinking_type,
+                allowed = ?spec.thinking_types,
+                "模型不支持所需的 thinking 类型，改用拼文本方式"
+            );
+            return None;
+        };
+        let mut t = serde_json::Map::new();
+        t.insert("type".into(), thinking_type.into());
+        if !spec.thinking_displays.is_empty() {
+            let requested = thinking.display.as_deref().unwrap_or("summarized");
+            let display = if spec.thinking_displays.iter().any(|d| d == requested) {
+                Some(requested.to_string())
+            } else if spec.thinking_displays.iter().any(|d| d == "summarized") {
+                Some("summarized".to_string())
+            } else {
+                None
+            };
+            if let Some(d) = display {
+                t.insert("display".into(), d.into());
+            }
+        }
+        fields.insert("thinking".into(), serde_json::Value::Object(t));
+    }
+
+    if let Some(field) = spec.effort_field {
+        let requested = req
+            .output_config
+            .as_ref()
+            .map(|c| c.effort.as_str())
+            .unwrap_or("high");
+        match pick_effort(requested, &spec.efforts) {
+            Some(effort) => {
+                if effort != requested {
+                    tracing::info!(
+                        kiro_id = %kiro_id,
+                        requested = %requested,
+                        effective = %effort,
+                        "effort 不在模型声明的取值内，已就近映射"
+                    );
+                }
+                let key = match field {
+                    EffortField::OutputConfig => "output_config",
+                    EffortField::Reasoning => "reasoning",
+                };
+                fields.insert(key.into(), serde_json::json!({ "effort": effort }));
+            }
+            None => {
+                tracing::warn!(kiro_id = %kiro_id, requested = %requested, "无法识别的 effort，不下发该字段");
+            }
+        }
+    }
+
+    if let Some((min, max)) = spec.max_tokens_range {
+        let clamped = (req.max_tokens as i64).clamp(min, max.max(min));
+        fields.insert("max_tokens".into(), clamped.into());
+    }
+
+    if fields.is_empty() {
+        return None;
+    }
+    let value = serde_json::Value::Object(fields);
+    tracing::debug!(kiro_id = %kiro_id, fields = %value, "使用结构化请求字段");
+    Some(value)
 }
 
 /// 获取当前生效的注册表快照（克隆 `Arc`，廉价）。
@@ -478,6 +750,71 @@ pub struct ConversionResult {
     pub conversation_state: ConversationState,
     /// 工具名称映射（短名称 → 原始名称），仅当存在超长工具名时非空
     pub tool_name_map: HashMap<String, String>,
+    /// 结构化模型参数（`additionalModelRequestFields`），模型不支持或未启用 thinking 时为 None
+    pub native_fields: Option<serde_json::Value>,
+    /// 使用结构化字段时，另备一份按旧方式（system 拼文本标签、思考写回文本）构造的请求，
+    /// 供上游因该字段返回 400 时兜底重试
+    pub fallback_state: Option<ConversationState>,
+}
+
+/// 序列化后的上游请求体
+#[derive(Debug)]
+pub struct KiroBodies {
+    /// 首选请求体
+    pub body: String,
+    /// 兜底请求体（仅首选请求体带结构化字段时存在）
+    pub fallback_body: Option<String>,
+    /// 工具名称映射（短名称 → 原始名称）
+    pub tool_name_map: HashMap<String, String>,
+}
+
+impl KiroBodies {
+    /// 首选请求体是否带结构化字段（思考将以 reasoningContentEvent 下发）
+    pub fn native(&self) -> bool {
+        self.fallback_body.is_some()
+    }
+}
+
+impl ConversionResult {
+    /// 序列化为上游请求体（含兜底请求体）
+    pub fn into_bodies(self) -> serde_json::Result<KiroBodies> {
+        use crate::kiro::model::requests::kiro::KiroRequest;
+        let body = serde_json::to_string(
+            &KiroRequest::from_conversation_state(self.conversation_state)
+                .with_additional_model_request_fields(self.native_fields),
+        )?;
+        let fallback_body = self
+            .fallback_state
+            .map(|state| serde_json::to_string(&KiroRequest::from_conversation_state(state)))
+            .transpose()?;
+        Ok(KiroBodies {
+            body,
+            fallback_body,
+            tool_name_map: self.tool_name_map,
+        })
+    }
+}
+
+/// 发给客户端的上游思考签名前缀
+///
+/// 客户端下一轮会把 thinking 块（含签名）原样带回。只有带此前缀、且模型一致的签名
+/// 才回放给上游；本地生成的签名（sha256 hex）和无法识别的签名一律不回放，
+/// 否则上游返回 400 THINKING_SIGNATURE_INVALID。
+const UPSTREAM_SIGNATURE_PREFIX: &str = "kiro:v1:";
+
+/// 把上游签名封装为客户端可见的签名：`kiro:v1:<kiroId>:<上游签名>`
+pub(crate) fn wrap_upstream_signature(kiro_id: &str, signature: &str) -> String {
+    format!(
+        "{UPSTREAM_SIGNATURE_PREFIX}{}:{signature}",
+        kiro_id.to_lowercase()
+    )
+}
+
+/// 解出可回放给 `kiro_id` 模型的上游签名；不是上游签名或模型不一致返回 None
+fn unwrap_upstream_signature<'a>(wrapped: &'a str, kiro_id: &str) -> Option<&'a str> {
+    let rest = wrapped.strip_prefix(UPSTREAM_SIGNATURE_PREFIX)?;
+    let (model, signature) = rest.split_once(':')?;
+    (model.eq_ignore_ascii_case(kiro_id) && !signature.is_empty()).then_some(signature)
 }
 
 /// 转换错误
@@ -797,6 +1134,37 @@ fn convert_request_inner(
     req: &MessagesRequest,
     options: ConvertRequestOptions,
 ) -> Result<ConversionResult, ConversionError> {
+    let model_id = map_model(&req.model)
+        .ok_or_else(|| ConversionError::UnsupportedModel(req.model.clone()))?;
+
+    let native_fields = build_native_fields(req, &model_id);
+    let mut result = build_conversation(req, options, native_fields.is_some())?;
+    if native_fields.is_some() {
+        let fallback = build_conversation(req, options, false)?;
+        result.fallback_state = Some(fallback.conversation_state);
+        tracing::info!(
+            model = %req.model,
+            kiro_id = %model_id,
+            fields = ?native_fields,
+            "使用结构化请求字段（已备拼文本兜底请求）"
+        );
+    } else {
+        tracing::debug!(model = %req.model, kiro_id = %model_id, "不使用结构化请求字段，沿用拼文本方式");
+    }
+    result.native_fields = native_fields;
+    Ok(result)
+}
+
+/// 构造 ConversationState
+///
+/// `native = true`：思考配置通过结构化字段下发，system 不再拼 thinking 标签；
+/// 历史中带上游签名的 thinking 块回放为 reasoningContent，其余 thinking 块丢弃。
+/// `native = false`：旧方式，thinking 配置拼进 system，历史思考写回 `<thinking>` 文本。
+fn build_conversation(
+    req: &MessagesRequest,
+    options: ConvertRequestOptions,
+    native: bool,
+) -> Result<ConversionResult, ConversionError> {
     // 1. 映射模型
     let model_id = map_model(&req.model)
         .ok_or_else(|| ConversionError::UnsupportedModel(req.model.clone()))?;
@@ -846,7 +1214,7 @@ fn convert_request_inner(
     tools = apply_tool_choice(&req.tool_choice, tools);
 
     // 7. 构建历史消息（需要先构建，以便收集历史中使用的工具）
-    let mut history = build_history(req, messages, &model_id, &mut tool_name_map)?;
+    let mut history = build_history(req, messages, &model_id, &mut tool_name_map, native)?;
 
     // 7.5. Codex Responses：将 current 中属于上一轮 tool_use 的 tool_result 归并到 history
     if options.reconcile_tool_results {
@@ -920,6 +1288,8 @@ fn convert_request_inner(
     Ok(ConversionResult {
         conversation_state,
         tool_name_map,
+        native_fields: None,
+        fallback_state: None,
     })
 }
 
@@ -1986,11 +2356,18 @@ fn build_history(
     messages: &[super::types::Message],
     model_id: &str,
     tool_name_map: &mut HashMap<String, String>,
+    native: bool,
 ) -> Result<Vec<Message>, ConversionError> {
     let mut history = Vec::new();
 
-    // 生成thinking前缀（如果需要）
-    let thinking_prefix = generate_thinking_prefix(req);
+    // 生成thinking前缀（如果需要）；结构化字段路径下由字段控制，不再拼文本
+    let thinking_prefix = if native {
+        None
+    } else {
+        generate_thinking_prefix(req)
+    };
+    // 回放上游签名的目标模型（仅结构化字段路径）
+    let replay_model = native.then_some(model_id);
 
     // 1. 处理系统消息
     if let Some(ref system) = req.system {
@@ -2047,7 +2424,8 @@ fn build_history(
         if msg.role == "user" {
             // 先处理累积的 assistant 消息
             if !assistant_buffer.is_empty() {
-                let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+                let merged =
+                    merge_assistant_messages(&assistant_buffer, tool_name_map, replay_model)?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
             }
@@ -2066,7 +2444,7 @@ fn build_history(
 
     // 处理末尾累积的 assistant 消息
     if !assistant_buffer.is_empty() {
-        let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+        let merged = merge_assistant_messages(&assistant_buffer, tool_name_map, replay_model)?;
         history.push(Message::Assistant(merged));
     }
 
@@ -2221,11 +2599,16 @@ fn strip_stray_prefix(before: &str) -> (&str, bool) {
 }
 
 /// 转换 assistant 消息
+///
+/// `replay_model`：结构化字段路径下的目标 kiroId。此时 thinking 块不再写回文本：
+/// 带本模型上游签名的回放为 reasoningContent（只取第一个），其余丢弃。
 fn convert_assistant_message(
     msg: &super::types::Message,
     tool_name_map: &mut HashMap<String, String>,
+    replay_model: Option<&str>,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     let mut thinking_content = String::new();
+    let mut reasoning: Option<(String, String)> = None;
     let mut text_content = String::new();
     let mut tool_uses = Vec::new();
 
@@ -2244,7 +2627,27 @@ fn convert_assistant_message(
                 if let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone()) {
                     match block.block_type.as_str() {
                         "thinking" => {
-                            if let Some(thinking) = block.thinking {
+                            if let Some(kiro_id) = replay_model {
+                                let signature = block
+                                    .signature
+                                    .as_deref()
+                                    .and_then(|sig| unwrap_upstream_signature(sig, kiro_id));
+                                match signature {
+                                    Some(sig) if reasoning.is_none() => {
+                                        reasoning = Some((
+                                            block.thinking.unwrap_or_default(),
+                                            sig.to_string(),
+                                        ));
+                                    }
+                                    Some(_) => tracing::debug!(
+                                        "同一条 assistant 消息有多个带签名的 thinking 块，只回放第一个"
+                                    ),
+                                    None => tracing::debug!(
+                                        has_signature = block.signature.is_some(),
+                                        "历史 thinking 块不带本模型的上游签名，不回放"
+                                    ),
+                                }
+                            } else if let Some(thinking) = block.thinking {
                                 thinking_content.push_str(&thinking);
                             }
                         }
@@ -2298,6 +2701,14 @@ fn convert_assistant_message(
     if !tool_uses.is_empty() {
         assistant = assistant.with_tool_uses(tool_uses);
     }
+    if let Some((text, signature)) = reasoning {
+        tracing::debug!(
+            text_len = text.len(),
+            signature_len = signature.len(),
+            "回放历史思考（reasoningContent）"
+        );
+        assistant = assistant.with_reasoning(text, signature);
+    }
 
     Ok(HistoryAssistantMessage {
         assistant_response_message: assistant,
@@ -2309,18 +2720,23 @@ fn convert_assistant_message(
 fn merge_assistant_messages(
     messages: &[&super::types::Message],
     tool_name_map: &mut HashMap<String, String>,
+    replay_model: Option<&str>,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     assert!(!messages.is_empty());
     if messages.len() == 1 {
-        return convert_assistant_message(messages[0], tool_name_map);
+        return convert_assistant_message(messages[0], tool_name_map, replay_model);
     }
 
     let mut all_tool_uses: Vec<ToolUseEntry> = Vec::new();
     let mut content_parts: Vec<String> = Vec::new();
+    let mut reasoning = None;
 
     for msg in messages {
-        let converted = convert_assistant_message(msg, tool_name_map)?;
+        let converted = convert_assistant_message(msg, tool_name_map, replay_model)?;
         let am = converted.assistant_response_message;
+        if reasoning.is_none() {
+            reasoning = am.reasoning_content;
+        }
         if !am.content.trim().is_empty() {
             content_parts.push(am.content);
         }
@@ -2339,6 +2755,7 @@ fn merge_assistant_messages(
     if !all_tool_uses.is_empty() {
         assistant = assistant.with_tool_uses(all_tool_uses);
     }
+    assistant.reasoning_content = reasoning;
     Ok(HistoryAssistantMessage {
         assistant_response_message: assistant,
     })
@@ -2347,6 +2764,7 @@ fn merge_assistant_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiro::model::model_catalog::{CatalogModel, TokenLimits};
     use std::sync::Mutex;
 
     /// Codex 请求以 prompt_cache_key 携带稳定 conversation_id，应据此复用会话 ID
@@ -4098,7 +4516,8 @@ mod tests {
             ]),
         };
 
-        let result = convert_assistant_message(&msg, &mut HashMap::new()).expect("应该成功转换");
+        let result =
+            convert_assistant_message(&msg, &mut HashMap::new(), None).expect("应该成功转换");
 
         // 验证 content 不为空（使用占位符）
         assert!(
@@ -4133,7 +4552,8 @@ mod tests {
             ]),
         };
 
-        let result = convert_assistant_message(&msg, &mut HashMap::new()).expect("应该成功转换");
+        let result =
+            convert_assistant_message(&msg, &mut HashMap::new(), None).expect("应该成功转换");
 
         // 验证 content 使用原始文本（不是占位符）
         assert_eq!(
@@ -4173,7 +4593,8 @@ mod tests {
         };
 
         let messages: Vec<&AnthropicMessage> = vec![&msg1, &msg2];
-        let result = merge_assistant_messages(&messages, &mut HashMap::new()).expect("合并应成功");
+        let result =
+            merge_assistant_messages(&messages, &mut HashMap::new(), None).expect("合并应成功");
 
         let content = &result.assistant_response_message.content;
         assert!(content.contains("<thinking>"), "应包含 thinking 标签");
@@ -4294,6 +4715,124 @@ mod tests {
         assert_eq!(map_model("gpt-4"), None);
     }
 
+    fn catalog(entries: &[(&str, Option<i32>, Option<i32>)]) -> Vec<CatalogModel> {
+        entries
+            .iter()
+            .map(|&(id, out, input)| CatalogModel {
+                model_id: id.to_string(),
+                token_limits: Some(TokenLimits {
+                    max_input_tokens: input,
+                    max_output_tokens: out,
+                }),
+                additional_model_request_fields_schema: None,
+            })
+            .collect()
+    }
+
+    /// 只改目录里有的模型、只改上游给出的字段；kiroId 匹配忽略大小写
+    #[test]
+    fn test_correct_models_by_catalog() {
+        let mut models = default_models();
+        let sonnet = models
+            .iter_mut()
+            .find(|m| m.kiro_id == "claude-sonnet-5.5")
+            .unwrap();
+        sonnet.max_tokens = 128_000;
+        // 手动写入错误值，不依赖内置默认表的取值
+        let luna = models
+            .iter_mut()
+            .find(|m| m.kiro_id == "gpt-5.6-luna")
+            .unwrap();
+        luna.max_tokens = 128_000;
+        luna.context_window = 1_000_000;
+        let limits: HashMap<_, _> = [
+            (
+                "claude-sonnet-5.5".to_string(),
+                (Some(64_000), Some(1_000_000)),
+            ),
+            ("gpt-5.6-luna".to_string(), (Some(64_000), Some(986_000))),
+            // 只给了输出上限
+            ("claude-haiku-4.5".to_string(), (Some(32_000), None)),
+        ]
+        .into_iter()
+        .collect();
+        let before = default_models();
+        let changed = correct_models(&mut models, &limits);
+
+        let get =
+            |list: &[ModelDef], id: &str| list.iter().find(|m| m.kiro_id == id).cloned().unwrap();
+        let sonnet = get(&models, "claude-sonnet-5.5");
+        assert_eq!(sonnet.max_tokens, 64_000);
+        assert_eq!(sonnet.context_window, 1_000_000);
+        let luna = get(&models, "gpt-5.6-luna");
+        assert_eq!(luna.max_tokens, 64_000);
+        assert_eq!(luna.context_window, 986_000);
+        let haiku = get(&models, "claude-haiku-4.5");
+        assert_eq!(haiku.max_tokens, 32_000);
+        assert_eq!(
+            haiku.context_window,
+            get(&before, "claude-haiku-4.5").context_window,
+            "上游没给输入上限时保持原值"
+        );
+        // 目录里没有的模型不动
+        let opus = get(&models, "claude-opus-4.8");
+        assert_eq!(opus.max_tokens, get(&before, "claude-opus-4.8").max_tokens);
+        // sonnet 改了 max_tokens；luna 至少改了 context_window；haiku 改了 max_tokens
+        assert_eq!(changed, 3);
+
+        // 再跑一次没有变化
+        assert_eq!(correct_models(&mut models, &limits), 0);
+    }
+
+    /// 应用目录后热替换 models（Admin 保存），手写的错误上限会被重新校正
+    #[test]
+    fn test_apply_and_reapply_model_catalog() {
+        let _lock = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut wrong = default_models();
+        for m in wrong.iter_mut() {
+            m.max_tokens = 128_000;
+        }
+        set_model_registry_settings(ModelRegistrySettings {
+            models: wrong.clone(),
+            aliases: HashMap::new(),
+        });
+        apply_model_catalog(&catalog(&[
+            ("auto", None, None),
+            ("CLAUDE-OPUS-5.5", Some(64_000), Some(1_000_000)),
+            ("gpt-5.6-sol", Some(64_000), Some(986_000)),
+        ]));
+        let find = |id: &str| {
+            registered_models()
+                .iter()
+                .find(|m| m.kiro_id == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(find("claude-opus-5.5").max_tokens, 64_000);
+        assert_eq!(get_context_window_size("gpt-5.6-sol"), 986_000);
+
+        // Admin 再次写入错误值后重新校正
+        set_model_registry_settings(ModelRegistrySettings {
+            models: wrong,
+            aliases: HashMap::new(),
+        });
+        assert_eq!(find("claude-opus-5.5").max_tokens, 128_000);
+        reapply_model_catalog();
+        assert_eq!(find("claude-opus-5.5").max_tokens, 64_000);
+
+        // 目录为空（全是 null 上限）不覆盖已保存的目录
+        apply_model_catalog(&catalog(&[("auto", None, None)]));
+        reapply_model_catalog();
+        assert_eq!(find("claude-opus-5.5").max_tokens, 64_000);
+
+        // 复原，避免影响其他测试
+        *catalog_limits().write() = HashMap::new();
+        set_model_registry_settings(ModelRegistrySettings {
+            models: default_models(),
+            aliases: HashMap::new(),
+        });
+    }
+
     #[test]
     fn test_default_models_context_window_parity() {
         // 1M 上下文模型
@@ -4301,7 +4840,8 @@ mod tests {
         assert_eq!(get_context_window_size("claude-opus-5-5"), 1_000_000);
         assert_eq!(get_context_window_size("claude-sonnet-5-5"), 1_000_000);
         assert_eq!(get_context_window_size("claude-sonnet-4-6"), 1_000_000);
-        assert_eq!(get_context_window_size("gpt-5.6-luna"), 1_000_000);
+        // GPT 系列上游 maxInputTokens 为 986000
+        assert_eq!(get_context_window_size("gpt-5.6-luna"), 986_000);
         // 200K 上下文模型
         assert_eq!(
             get_context_window_size("claude-haiku-4-5-20251001"),
@@ -4438,11 +4978,211 @@ mod tests {
             ]),
         };
         let mut map = HashMap::new();
-        let result = convert_assistant_message(&msg, &mut map).unwrap();
+        let result = convert_assistant_message(&msg, &mut map, None).unwrap();
         let content = result.assistant_response_message.content;
         assert!(
             !content.contains("<invoke"),
             "净化后不应含 <invoke>，实际: {content:?}"
         );
+    }
+
+    // ==================== 结构化请求字段（additionalModelRequestFields） ====================
+
+    fn native_request(model: &str, body: serde_json::Value) -> MessagesRequest {
+        let mut v = serde_json::json!({
+            "model": model,
+            "max_tokens": 128000,
+            "system": "You are helpful.",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        for (k, val) in body.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn install_opus55_spec() {
+        set_model_registry_settings(ModelRegistrySettings {
+            models: default_models(),
+            aliases: HashMap::new(),
+        });
+        let schema: serde_json::Value = serde_json::from_str(r#"{"type": "object", "properties": {"thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["adaptive"]}, "display": {"type": "string", "enum": ["summarized", "omitted"]}}, "required": ["type"]}, "output_config": {"type": "object", "properties": {"effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "default": "medium"}}}, "max_tokens": {"type": "integer", "minimum": 1024, "maximum": 64000}}, "additionalProperties": false}"#).unwrap();
+        let sonnet46: serde_json::Value = serde_json::from_str(r#"{"type": "object", "properties": {"thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["adaptive", "disabled"]}}}, "output_config": {"type": "object", "properties": {"effort": {"type": "string", "enum": ["low", "medium", "high", "max"]}}}}}"#).unwrap();
+        store_native_fields_specs(&[
+            CatalogModel {
+                model_id: "claude-opus-5.5".into(),
+                token_limits: None,
+                additional_model_request_fields_schema: Some(schema),
+            },
+            CatalogModel {
+                model_id: "claude-sonnet-4.6".into(),
+                token_limits: None,
+                additional_model_request_fields_schema: Some(sonnet46),
+            },
+        ]);
+    }
+
+    #[test]
+    fn test_pick_effort() {
+        let all: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let no_xhigh: Vec<String> = ["low", "medium", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick_effort("high", &all).as_deref(), Some("high"));
+        assert_eq!(pick_effort("HIGH", &all).as_deref(), Some("high"));
+        assert_eq!(pick_effort("xhigh", &no_xhigh).as_deref(), Some("high"));
+        assert_eq!(pick_effort("minimal", &all).as_deref(), Some("low"));
+        assert_eq!(pick_effort("bogus", &all), None);
+    }
+
+    #[test]
+    fn test_upstream_signature_wrap_roundtrip() {
+        let wrapped = wrap_upstream_signature("claude-opus-5.5", "EsYBabc");
+        assert_eq!(
+            unwrap_upstream_signature(&wrapped, "CLAUDE-OPUS-5.5"),
+            Some("EsYBabc")
+        );
+        // 模型不一致不回放
+        assert_eq!(unwrap_upstream_signature(&wrapped, "claude-sonnet-5"), None);
+        // 本地签名（sha256 hex）不回放
+        assert_eq!(
+            unwrap_upstream_signature(&"a".repeat(64), "claude-opus-5.5"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_native_fields_request_and_fallback() {
+        let _lock = REGISTRY_TEST_LOCK.lock().unwrap();
+        install_opus55_spec();
+
+        let req = native_request(
+            "claude-opus-5-5",
+            serde_json::json!({"output_config": {"effort": "xhigh"}}),
+        );
+        let result = convert_request(&req).unwrap();
+        let fields = result.native_fields.clone().expect("应使用结构化字段");
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert_eq!(fields["thinking"]["display"], "summarized");
+        assert_eq!(fields["output_config"]["effort"], "xhigh");
+        // 128000 夹到 schema 上限
+        assert_eq!(fields["max_tokens"], 64000);
+
+        // 首选请求 system 不拼 thinking 标签；兜底请求拼
+        let system_turn = |state: &ConversationState| match &state.history[0] {
+            Message::User(u) => u.user_input_message.content.clone(),
+            _ => panic!("首轮应为 system user 轮"),
+        };
+        assert!(!system_turn(&result.conversation_state).contains("<thinking_mode>"));
+        let fallback = result.fallback_state.as_ref().expect("应备兜底请求");
+        assert!(system_turn(fallback).contains("<thinking_mode>adaptive</thinking_mode>"));
+
+        let bodies = result.into_bodies().unwrap();
+        assert!(bodies.native());
+        assert!(bodies.body.contains("\"additionalModelRequestFields\""));
+        assert!(
+            !bodies
+                .fallback_body
+                .as_deref()
+                .unwrap()
+                .contains("additionalModelRequestFields")
+        );
+
+        // display 透传客户端的 omitted
+        let req = native_request(
+            "claude-opus-5-5",
+            serde_json::json!({"thinking": {"type": "adaptive", "display": "omitted"}}),
+        );
+        let fields = convert_request(&req).unwrap().native_fields.unwrap();
+        assert_eq!(fields["thinking"]["display"], "omitted");
+
+        // sonnet-4.6 没有 xhigh、没有 display / max_tokens
+        let req = native_request(
+            "claude-sonnet-4-6",
+            serde_json::json!({"output_config": {"effort": "xhigh"}}),
+        );
+        let fields = convert_request(&req).unwrap().native_fields.unwrap();
+        assert_eq!(fields["output_config"]["effort"], "high");
+        assert!(fields["thinking"].get("display").is_none());
+        assert!(fields.get("max_tokens").is_none());
+
+        // 未启用 thinking：不带字段
+        let mut req = native_request("claude-opus-5-5", serde_json::json!({}));
+        req.thinking = None;
+        let result = convert_request(&req).unwrap();
+        assert!(result.native_fields.is_none());
+        assert!(result.fallback_state.is_none());
+
+        // 目录里没有 schema 的模型：照旧拼文本
+        let req = native_request("claude-haiku-4-5", serde_json::json!({}));
+        let result = convert_request(&req).unwrap();
+        assert!(result.native_fields.is_none());
+        assert!(system_turn(&result.conversation_state).contains("<thinking_mode>"));
+
+        *native_fields_specs().write() = HashMap::new();
+    }
+
+    #[test]
+    fn test_native_history_replays_only_upstream_signatures() {
+        let _lock = REGISTRY_TEST_LOCK.lock().unwrap();
+        install_opus55_spec();
+
+        let upstream_sig = wrap_upstream_signature("claude-opus-5.5", "EsYBreal");
+        let req = native_request(
+            "claude-opus-5-5",
+            serde_json::json!({"messages": [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "think-1", "signature": upstream_sig},
+                    {"type": "text", "text": "a1"}
+                ]},
+                {"role": "user", "content": "q2"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "local", "signature": "a".repeat(64)},
+                    {"type": "text", "text": "a2"}
+                ]},
+                {"role": "user", "content": "q3"}
+            ]}),
+        );
+        let result = convert_request(&req).unwrap();
+        let assistants: Vec<&AssistantMessage> = result
+            .conversation_state
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(&a.assistant_response_message),
+                _ => None,
+            })
+            .collect();
+        // [system ack, a1, a2]
+        assert_eq!(assistants.len(), 3);
+        let r1 = assistants[1].reasoning_content.as_ref().expect("a1 应回放");
+        assert_eq!(r1.reasoning_text.text, "think-1");
+        assert_eq!(r1.reasoning_text.signature, "EsYBreal");
+        assert_eq!(assistants[1].content, "a1");
+        // 本地签名：不回放，也不写回文本
+        assert!(assistants[2].reasoning_content.is_none());
+        assert_eq!(assistants[2].content, "a2");
+
+        // 兜底请求：思考写回 <thinking> 文本，不带 reasoningContent
+        let fallback = result.fallback_state.unwrap();
+        let fb: Vec<&AssistantMessage> = fallback
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(&a.assistant_response_message),
+                _ => None,
+            })
+            .collect();
+        assert!(fb.iter().all(|a| a.reasoning_content.is_none()));
+        assert!(fb[1].content.starts_with("<thinking>think-1</thinking>"));
+
+        *native_fields_specs().write() = HashMap::new();
     }
 }

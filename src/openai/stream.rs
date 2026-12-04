@@ -56,6 +56,8 @@ pub struct OpenAiStreamContext {
     credential_id: i64,
     /// 本次请求上游计费的 credits 消耗（meteringEvent 累加）
     credits_used: f64,
+    /// 结构化字段路径：思考来自 reasoningContentEvent，正文不含 `<thinking>` 标签
+    native_reasoning: bool,
 }
 
 impl OpenAiStreamContext {
@@ -85,7 +87,34 @@ impl OpenAiStreamContext {
             usage_reported: false,
             credential_id: -1,
             credits_used: 0.0,
+            native_reasoning: false,
         }
+    }
+
+    /// 启用结构化字段路径（思考来自 reasoningContentEvent）
+    pub fn set_native_reasoning(&mut self, enabled: bool) {
+        self.native_reasoning = enabled;
+    }
+
+    /// 上游思考文本 → `reasoning_content` 增量（签名对 OpenAI 客户端无意义，丢弃）
+    fn process_reasoning(
+        &mut self,
+        reasoning: &crate::kiro::model::events::ReasoningContentEvent,
+    ) -> Vec<OpenAiChunk> {
+        let Some(text) = reasoning.text.as_deref().filter(|t| !t.is_empty()) else {
+            return Vec::new();
+        };
+        if !self.native_reasoning {
+            tracing::debug!("非结构化字段路径收到 reasoningContentEvent，忽略");
+            return Vec::new();
+        }
+        self.completion_tokens += (text.len() as i32 + 3) / 4;
+        let mut chunks = Vec::new();
+        if !self.sent_role {
+            chunks.push(self.initial_chunk());
+        }
+        chunks.push(self.make_choice_chunk(json!({"reasoning_content": text}), None));
+        chunks
     }
 
     /// 设置本次流使用的上游凭据 id（供监控按凭据统计）
@@ -141,6 +170,7 @@ impl OpenAiStreamContext {
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<OpenAiChunk> {
         match event {
             Event::AssistantResponse(resp) => self.process_text(&resp.content),
+            Event::ReasoningContent(reasoning) => self.process_reasoning(reasoning),
             Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
             Event::ContextUsage(context_usage) => {
                 let window_size = get_context_window_size(&self.model);
@@ -192,7 +222,7 @@ impl OpenAiStreamContext {
 
         self.completion_tokens += (content.len() as i32 + 3) / 4;
 
-        if self.thinking_enabled {
+        if self.thinking_enabled && !self.native_reasoning {
             return self.process_text_with_thinking(content);
         }
 

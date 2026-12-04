@@ -76,6 +76,8 @@ pub struct ResponsesStreamContext {
     credential_id: i64,
     /// 本次请求上游计费的 credits 消耗（meteringEvent 累加）
     credits_used: f64,
+    /// 结构化字段路径：思考来自 reasoningContentEvent，正文不含 `<thinking>` 标签
+    native_reasoning: bool,
 }
 
 impl ResponsesStreamContext {
@@ -115,7 +117,41 @@ impl ResponsesStreamContext {
             usage_reported: false,
             credential_id: -1,
             credits_used: 0.0,
+            native_reasoning: false,
         }
+    }
+
+    /// 启用结构化字段路径（思考来自 reasoningContentEvent）
+    pub fn set_native_reasoning(&mut self, enabled: bool) {
+        self.native_reasoning = enabled;
+    }
+
+    /// 上游思考文本 → reasoning summary 增量（签名对 Responses 客户端无意义，丢弃）
+    fn process_reasoning(
+        &mut self,
+        reasoning: &crate::kiro::model::events::ReasoningContentEvent,
+    ) -> Vec<ResponsesSseEvent> {
+        let Some(text) = reasoning.text.as_deref().filter(|t| !t.is_empty()) else {
+            return Vec::new();
+        };
+        if !self.native_reasoning {
+            tracing::debug!("非结构化字段路径收到 reasoningContentEvent，忽略");
+            return Vec::new();
+        }
+        self.output_tokens += (text.len() as i32 + 3) / 4;
+        let mut events = self.ensure_reasoning_started();
+        self.reasoning_text.push_str(text);
+        events.push(self.event(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": self.message_item_id,
+                "output_index": self.output_index,
+                "summary_index": 0,
+                "delta": text
+            }),
+        ));
+        events
     }
 
     /// 启用 code mode 输出转换（子工具调用 → exec custom_tool_call）。
@@ -254,6 +290,7 @@ impl ResponsesStreamContext {
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<ResponsesSseEvent> {
         match event {
             Event::AssistantResponse(resp) => self.process_text(&resp.content),
+            Event::ReasoningContent(reasoning) => self.process_reasoning(reasoning),
             Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
             Event::ContextUsage(cu) => {
                 let window = get_context_window_size(&self.model);
@@ -305,7 +342,7 @@ impl ResponsesStreamContext {
         }
         self.output_tokens += (content.len() as i32 + 3) / 4;
 
-        if self.thinking_enabled {
+        if self.thinking_enabled && !self.native_reasoning {
             return self.process_text_with_thinking(content);
         }
 

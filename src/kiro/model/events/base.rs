@@ -20,6 +20,8 @@ pub enum EventType {
     Metadata,
     /// 非法状态事件
     InvalidState,
+    /// 思考内容事件（请求带 additionalModelRequestFields.thinking 时下发）
+    ReasoningContent,
     /// 未知事件类型
     Unknown,
 }
@@ -34,6 +36,7 @@ impl EventType {
             "contextUsageEvent" => Self::ContextUsage,
             "metadataEvent" => Self::Metadata,
             "invalidStateEvent" => Self::InvalidState,
+            "reasoningContentEvent" => Self::ReasoningContent,
             _ => Self::Unknown,
         }
     }
@@ -47,6 +50,7 @@ impl EventType {
             Self::ContextUsage => "contextUsageEvent",
             Self::Metadata => "metadataEvent",
             Self::InvalidState => "invalidStateEvent",
+            Self::ReasoningContent => "reasoningContentEvent",
             Self::Unknown => "unknown",
         }
     }
@@ -83,6 +87,8 @@ pub enum Event {
     Metadata(super::MetadataEvent),
     /// 非法状态
     InvalidState(super::InvalidStateEvent),
+    /// 思考内容（文本增量或签名）
+    ReasoningContent(super::ReasoningContentEvent),
     /// 未知事件 (保留原始帧数据)
     Unknown {},
     /// 服务端错误
@@ -147,6 +153,16 @@ impl Event {
             EventType::InvalidState => {
                 let payload = super::InvalidStateEvent::from_frame(&frame)?;
                 Ok(Self::InvalidState(payload))
+            }
+            EventType::ReasoningContent => {
+                let payload = super::ReasoningContentEvent::from_frame(&frame)?;
+                tracing::trace!(
+                    text_len = payload.text.as_ref().map(|t| t.len()),
+                    signature_len = payload.signature.as_ref().map(|s| s.len()),
+                    redacted = payload.redacted_content.is_some(),
+                    "收到 reasoningContentEvent"
+                );
+                Ok(Self::ReasoningContent(payload))
             }
             EventType::Unknown => Ok(Self::Unknown {}),
         }

@@ -472,6 +472,9 @@ fn default_trigger_lines() -> u32 {
 ///
 /// 顺序即匹配优先级（与原 `map_model` 的 if-else 顺序一致）。
 /// `get_models` / `map_model` / `get_context_window_size` 在配置未提供 `models` 时回退到此表。
+///
+/// maxTokens / contextWindow 取自上游 `List-Available-Models` 的 tokenLimits（2026-12）。
+/// 运行时会再按拉取到的上游目录自动校正，这里的值只在目录拉取失败时生效。
 pub fn default_models() -> Vec<ModelDef> {
     vec![
         ModelDef {
@@ -481,7 +484,7 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "claude-opus-4-8".to_string(),
             display_name: "Claude Opus 4.8".to_string(),
             created: 1779897600,
-            max_tokens: 128_000,
+            max_tokens: 64_000,
             context_window: 1_000_000,
         },
         ModelDef {
@@ -491,7 +494,7 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "claude-opus-5-5".to_string(),
             display_name: "Claude Opus 5.5".to_string(),
             created: 1776276000,
-            max_tokens: 128_000,
+            max_tokens: 64_000,
             context_window: 1_000_000,
         },
         ModelDef {
@@ -501,7 +504,7 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "claude-sonnet-5-5".to_string(),
             display_name: "Claude Sonnet 5.5".to_string(),
             created: 1771286400,
-            max_tokens: 128_000,
+            max_tokens: 64_000,
             context_window: 1_000_000,
         },
         ModelDef {
@@ -511,7 +514,7 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "claude-haiku-4-5-20251001".to_string(),
             display_name: "Claude Haiku 4.5".to_string(),
             created: 1760486400,
-            max_tokens: 64000,
+            max_tokens: 64_000,
             context_window: 200_000,
         },
         ModelDef {
@@ -521,8 +524,8 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "gpt-5.6-sol".to_string(),
             display_name: "GPT 5.6 Sol".to_string(),
             created: 1784000381,
-            max_tokens: 128_000,
-            context_window: 1_000_000,
+            max_tokens: 64_000,
+            context_window: 986_000,
         },
         ModelDef {
             family: "gpt-5.6-terra".to_string(),
@@ -531,8 +534,8 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "gpt-5.6-terra".to_string(),
             display_name: "GPT 5.6 Terra".to_string(),
             created: 1784000462,
-            max_tokens: 128_000,
-            context_window: 1_000_000,
+            max_tokens: 64_000,
+            context_window: 986_000,
         },
         ModelDef {
             family: "gpt-5.6-luna".to_string(),
@@ -541,8 +544,8 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "gpt-5.6-luna".to_string(),
             display_name: "GPT 5.6 Luna".to_string(),
             created: 1784000499,
-            max_tokens: 128_000,
-            context_window: 1_000_000,
+            max_tokens: 64_000,
+            context_window: 986_000,
         },
         ModelDef {
             family: "sonnet".to_string(),
@@ -551,7 +554,7 @@ pub fn default_models() -> Vec<ModelDef> {
             display_id: "claude-sonnet-4-6".to_string(),
             display_name: "Claude Sonnet 4.6".to_string(),
             created: 1784249340,
-            max_tokens: 128_000,
+            max_tokens: 64_000,
             context_window: 1_000_000,
         },
     ]

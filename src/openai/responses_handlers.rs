@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 use crate::anthropic::{AppState, conversion_error_parts, get_context_window_size};
 use crate::kiro::model::events::Event;
-use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::parser::error::ParseError;
 use crate::token;
@@ -67,6 +66,10 @@ const RESPONSES_PING_INTERVAL: Duration = Duration::from_secs(25);
 struct ResponsesStreamRestarter {
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: String,
+    /// 兜底请求体（结构化字段被上游拒绝时使用）
+    fallback_body: Option<String>,
+    /// 最近一次建流是否用了兜底请求体
+    used_fallback: bool,
     /// 原始入站字节（透传凭据重放使用）
     raw_body: bytes::Bytes,
     model: String,
@@ -93,6 +96,7 @@ impl ResponsesStreamRestarter {
         if self.current_credential_id >= 0 {
             ctx.set_credential_id(self.current_credential_id as u64);
         }
+        ctx.set_native_reasoning(self.fallback_body.is_some() && !self.used_fallback);
         ctx
     }
 
@@ -105,6 +109,7 @@ impl ResponsesStreamRestarter {
             .provider
             .call_api_stream(crate::kiro::provider::UpstreamRequest {
                 kiro_body: &self.request_body,
+                fallback_body: self.fallback_body.as_deref(),
                 raw_body: &self.raw_body,
                 capability: crate::kiro::model::credentials::Capability::Openai,
                 passthrough_only: false,
@@ -120,6 +125,7 @@ impl ResponsesStreamRestarter {
             }
             Ok(r) => {
                 self.current_credential_id = r.credential_id as i64;
+                self.used_fallback = r.used_fallback;
                 crate::metrics::inc_stream_restarted();
                 Some(r.response)
             }
@@ -313,9 +319,7 @@ pub async fn create_response(State(state): State<AppState>, raw_body: bytes::Byt
         }
     };
 
-    let kiro_request = KiroRequest::from_conversation_state(conversion_result.conversation_state);
-
-    let request_body = match serde_json::to_string(&kiro_request) {
+    let bodies = match conversion_result.into_bodies() {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -342,7 +346,11 @@ pub async fn create_response(State(state): State<AppState>, raw_body: bytes::Byt
         .map(|t| t.is_enabled())
         .unwrap_or(false);
 
-    let tool_name_map = conversion_result.tool_name_map;
+    let native = bodies.native();
+    let fallback_body = bodies.fallback_body;
+    let request_body = bodies.body;
+    let tool_name_map = bodies.tool_name_map;
+    tracing::debug!(native, "Responses Kiro request body: {}", request_body);
 
     // code mode：请求 input 里含 additional_tools（codex gpt-5.6 responses-lite）
     let code_mode = super::code_mode::request_uses_code_mode(&payload.input);
@@ -355,6 +363,7 @@ pub async fn create_response(State(state): State<AppState>, raw_body: bytes::Byt
         handle_responses_stream(
             provider,
             &request_body,
+            fallback_body.as_deref(),
             &raw_body,
             &payload.model,
             input_tokens,
@@ -369,6 +378,7 @@ pub async fn create_response(State(state): State<AppState>, raw_body: bytes::Byt
         handle_responses_non_stream(
             provider,
             &request_body,
+            fallback_body.as_deref(),
             &raw_body,
             &payload.model,
             input_tokens,
@@ -396,6 +406,7 @@ async fn handle_responses_passthrough_only(
 ) -> Response {
     let req = crate::kiro::provider::UpstreamRequest {
         kiro_body: "",
+        fallback_body: None,
         raw_body,
         capability: crate::kiro::model::credentials::Capability::Openai,
         passthrough_only: true,
@@ -424,6 +435,7 @@ async fn handle_responses_passthrough_only(
 async fn handle_responses_stream(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
+    fallback_body: Option<&str>,
     raw_body: &bytes::Bytes,
     model: &str,
     input_tokens: i32,
@@ -436,6 +448,8 @@ async fn handle_responses_stream(
     let mut restarter = ResponsesStreamRestarter {
         provider: provider.clone(),
         request_body: request_body.to_string(),
+        fallback_body: fallback_body.map(str::to_string),
+        used_fallback: false,
         raw_body: raw_body.clone(),
         model: model.to_string(),
         input_tokens,
@@ -449,6 +463,7 @@ async fn handle_responses_stream(
     let upstream = match provider
         .call_api_stream(crate::kiro::provider::UpstreamRequest {
             kiro_body: &restarter.request_body,
+            fallback_body,
             raw_body,
             capability: crate::kiro::model::credentials::Capability::Openai,
             passthrough_only: false,
@@ -473,6 +488,7 @@ async fn handle_responses_stream(
     }
 
     restarter.current_credential_id = upstream.credential_id as i64;
+    restarter.used_fallback = upstream.used_fallback;
 
     let ctx = restarter.build_ctx();
     let stream = create_responses_sse_stream(upstream.response, ctx, restarter);
@@ -695,6 +711,7 @@ fn create_responses_sse_stream(
 async fn handle_responses_non_stream(
     provider: std::sync::Arc<crate::kiro::provider::KiroProvider>,
     request_body: &str,
+    fallback_body: Option<&str>,
     raw_body: &bytes::Bytes,
     model: &str,
     input_tokens: i32,
@@ -707,6 +724,7 @@ async fn handle_responses_non_stream(
     let upstream = match provider
         .call_api(crate::kiro::provider::UpstreamRequest {
             kiro_body: request_body,
+            fallback_body,
             raw_body,
             capability: crate::kiro::model::credentials::Capability::Openai,
             passthrough_only: false,
@@ -730,6 +748,7 @@ async fn handle_responses_non_stream(
         );
     }
 
+    let native_reasoning = fallback_body.is_some() && !upstream.used_fallback;
     let response = upstream.response;
     let credential_id = upstream.credential_id;
 
@@ -751,6 +770,7 @@ async fn handle_responses_non_stream(
     let _ = decoder.feed(&body_bytes);
 
     let mut text_content = String::new();
+    let mut native_reasoning_text = String::new();
     let mut tool_items: Vec<serde_json::Value> = Vec::new();
     let mut tool_buffers: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
@@ -763,6 +783,11 @@ async fn handle_responses_non_stream(
             if let Ok(event) = Event::from_frame(frame) {
                 match event {
                     Event::AssistantResponse(resp) => text_content.push_str(&resp.content),
+                    Event::ReasoningContent(reasoning) if native_reasoning => {
+                        if let Some(text) = reasoning.text.as_deref() {
+                            native_reasoning_text.push_str(text);
+                        }
+                    }
                     Event::Metering(metering) => {
                         if metering.usage > 0.0 {
                             credits_used += metering.usage;
@@ -860,7 +885,10 @@ async fn handle_responses_non_stream(
 
     let mut reasoning_text: Option<String> = None;
     let mut content_text = text_content.clone();
-    if thinking_enabled {
+    if native_reasoning {
+        // 结构化字段路径：思考来自 reasoningContentEvent，正文为纯文本
+        reasoning_text = Some(native_reasoning_text).filter(|t| !t.is_empty());
+    } else if thinking_enabled {
         let (reasoning, remaining) =
             crate::anthropic::extract_thinking_from_complete_text(&text_content);
         reasoning_text = reasoning;

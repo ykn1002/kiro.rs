@@ -72,8 +72,8 @@
 | `displayId` | string | `/v1/models` 展示 ID，如 `claude-sonnet-4-6`（`-thinking` 变体自动派生） |
 | `displayName` | string | `/v1/models` 展示名，如 `Claude Sonnet 4.6` |
 | `created` | number | `/v1/models` 创建时间戳（Unix 秒） |
-| `maxTokens` | number | `/v1/models` 的 max_tokens |
-| `contextWindow` | number | 上下文窗口大小，如 `200000` / `1000000` |
+| `maxTokens` | number | `/v1/models` 的 max_tokens。启动后会按上游模型目录自动校正 |
+| `contextWindow` | number | 上下文窗口大小，如 `200000` / `1000000`。启动后会按上游模型目录自动校正 |
 
 #### 上游指纹获取
 
@@ -181,7 +181,7 @@ Select-String -Path "$env:LOCALAPPDATA\Programs\Kiro\resources\app\extensions\ki
          "displayId": "claude-opus-4-8",
          "displayName": "Claude Opus 4.8",
          "created": 1779897600,
-         "maxTokens": 128000,
+         "maxTokens": 64000,
          "contextWindow": 1000000
       },
       {
@@ -191,7 +191,7 @@ Select-String -Path "$env:LOCALAPPDATA\Programs\Kiro\resources\app\extensions\ki
          "displayId": "claude-sonnet-4-6",
          "displayName": "Claude Sonnet 4.6",
          "created": 1784249340,
-         "maxTokens": 128000,
+         "maxTokens": 64000,
          "contextWindow": 1000000
       },
       {
@@ -474,14 +474,16 @@ wire_api = "responses"
 
 | 客户端模型名（模糊匹配） | Kiro 模型 ID | 展示 ID | 上下文窗口 | maxTokens |
 |----------------|-----------|---------|-----------|-----------|
-| `*opus*` 4.8 | `claude-opus-4.8` | `claude-opus-4-8` | 1,000,000 | 128,000 |
-| `*opus*` 5.5 | `claude-opus-5.5` | `claude-opus-5-5` | 1,000,000 | 128,000 |
-| `*sonnet*` 5.5 | `claude-sonnet-5.5` | `claude-sonnet-5-5` | 1,000,000 | 128,000 |
+| `*opus*` 4.8 | `claude-opus-4.8` | `claude-opus-4-8` | 1,000,000 | 64,000 |
+| `*opus*` 5.5 | `claude-opus-5.5` | `claude-opus-5-5` | 1,000,000 | 64,000 |
+| `*sonnet*` 5.5 | `claude-sonnet-5.5` | `claude-sonnet-5-5` | 1,000,000 | 64,000 |
 | `*haiku*` | `claude-haiku-4.5` | `claude-haiku-4-5-20251001` | 200,000 | 64,000 |
-| `*gpt-5.6-sol*` | `gpt-5.6-sol` | `gpt-5.6-sol` | 1,000,000 | 128,000 |
-| `*gpt-5.6-terra*` | `gpt-5.6-terra` | `gpt-5.6-terra` | 1,000,000 | 128,000 |
-| `*gpt-5.6-luna*` | `gpt-5.6-luna` | `gpt-5.6-luna` | 1,000,000 | 128,000 |
-| `*sonnet*` 4.6 | `claude-sonnet-4.6` | `claude-sonnet-4-6` | 1,000,000 | 128,000 |
+| `*gpt-5.6-sol*` | `gpt-5.6-sol` | `gpt-5.6-sol` | 986,000 | 64,000 |
+| `*gpt-5.6-terra*` | `gpt-5.6-terra` | `gpt-5.6-terra` | 986,000 | 64,000 |
+| `*gpt-5.6-luna*` | `gpt-5.6-luna` | `gpt-5.6-luna` | 986,000 | 64,000 |
+| `*sonnet*` 4.6 | `claude-sonnet-4.6` | `claude-sonnet-4-6` | 1,000,000 | 64,000 |
+
+> 上下文窗口与 maxTokens 取自上游 `List-Available-Models` 的 `tokenLimits`。启动 5 秒后会用可用的 Kiro 凭据拉取上游模型目录，之后每 6 小时一次，按 `kiroId` 自动校正模型表里的这两项（含 `config.json` 里手写的 `models`，以及 Admin 保存后的模型表）。校正只改内存，不回写 `config.json`；拉取失败时沿用配置值。日志搜「按上游目录校正」「模型表已按上游目录校正」。
 
 > 匹配按数组顺序取首个命中项。未命中任何规则时返回「模型不支持」（若凭据池内有 anthropic 透传凭据，则 fallback 到原样透传）。`modelAliases` 可为固定发送某模型名的客户端提供显式映射。
 

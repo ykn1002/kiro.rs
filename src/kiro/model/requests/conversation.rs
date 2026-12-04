@@ -303,6 +303,25 @@ pub struct AssistantMessage {
     /// 工具使用列表
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_uses: Option<Vec<ToolUseEntry>>,
+    /// 上游下发的思考内容（含签名），仅在使用结构化字段时原样回放
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<ReasoningContent>,
+}
+
+/// 历史中回放的思考内容：`{"reasoningText": {"text": ..., "signature": ...}}`
+///
+/// 签名必须是上游原样下发的值，被改动会返回 400 THINKING_SIGNATURE_INVALID。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningContent {
+    pub reasoning_text: ReasoningText,
+}
+
+/// 思考文本与签名
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningText {
+    pub text: String,
+    pub signature: String,
 }
 
 impl AssistantMessage {
@@ -311,7 +330,19 @@ impl AssistantMessage {
         Self {
             content: content.into(),
             tool_uses: None,
+            reasoning_content: None,
         }
+    }
+
+    /// 设置回放的思考内容
+    pub fn with_reasoning(mut self, text: impl Into<String>, signature: impl Into<String>) -> Self {
+        self.reasoning_content = Some(ReasoningContent {
+            reasoning_text: ReasoningText {
+                text: text.into(),
+                signature: signature.into(),
+            },
+        });
+        self
     }
 
     /// 设置工具使用

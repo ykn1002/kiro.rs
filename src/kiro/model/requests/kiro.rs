@@ -40,6 +40,10 @@ pub struct KiroRequest {
     /// 与 HTTP 头 `x-amzn-kiro-agent-mode` 一致
     #[serde(default = "default_agent_mode")]
     pub agent_mode: String,
+    /// 结构化模型参数（thinking / output_config.effort / max_tokens 等），
+    /// 按上游模型目录的 `additionalModelRequestFieldsSchema` 构造；不支持的模型必须省略
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_model_request_fields: Option<serde_json::Value>,
 }
 
 fn default_agent_mode() -> String {
@@ -53,7 +57,17 @@ impl KiroRequest {
             conversation_state,
             profile_arn: None,
             agent_mode: default_agent_mode(),
+            additional_model_request_fields: None,
         }
+    }
+
+    /// 设置结构化模型参数
+    pub fn with_additional_model_request_fields(
+        mut self,
+        fields: Option<serde_json::Value>,
+    ) -> Self {
+        self.additional_model_request_fields = fields;
+        self
     }
 }
 #[cfg(test)]

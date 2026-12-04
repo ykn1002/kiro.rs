@@ -842,7 +842,13 @@ impl AdminService {
         new_config.system_version = req.system_version.trim().to_string();
         new_config.node_version = req.node_version.trim().to_string();
         new_config.streaming_sdk_version = req.streaming_sdk_version.trim().to_string();
-        new_config.models = Some(req.models.clone());
+        // 按已拉取的上游目录校正后再写盘，避免保存时把错误上限写回 config.json
+        let mut models = req.models.clone();
+        let corrected = crate::anthropic::correct_with_model_catalog(&mut models);
+        if corrected > 0 {
+            tracing::info!(corrected, "保存配置时按上游模型目录校正了模型上限");
+        }
+        new_config.models = Some(models);
         new_config.model_aliases = normalized_aliases.clone();
         if let Some(ref policy) = req.chunked_write_policy {
             new_config.chunked_write_policy = policy.clone();
@@ -892,6 +898,8 @@ impl AdminService {
             *self.shared_admin_api_key.write() = k;
         }
         crate::anthropic::init_model_mapping(req.models, normalized_aliases);
+        // 手写的 models 可能带着错误上限，按已拉取的上游目录重新校正
+        crate::anthropic::reapply_model_catalog();
         crate::anthropic::set_chunked_write_policy(new_config.chunked_write_policy.clone());
         crate::openai::set_codex_truncation_correction(new_config.codex_truncation_correction);
         self.token_manager.replace_config(new_config);
